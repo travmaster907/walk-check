@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '1.0.0';
+  var VERSION = '1.1.0';
   var KEY = 'smc.v1';
   var EXT = 'Extinguisher', AED = 'AED';
   var WARN_DAYS = 60;
@@ -226,11 +226,14 @@
     var dm = doneMap(), root = h('div');
     if (!connected()) root.appendChild(h('div', { class: 'note' }, 'Sync is not set up yet. You can still check and add units; they wait on this phone. Set it up in Settings.'));
     var names = buildingNames();
-    if (!names.length) root.appendChild(h('p', { class: 'muted' }, 'No buildings yet. Open Settings and tap Sync now.'));
+    if (!names.length) root.appendChild(h('div', { class: 'empty' }, h('strong', null, 'No buildings yet'), h('span', null, 'Open Settings, then tap Sync now to load your buildings from the Sheet.')));
     names.forEach(function (b) {
       var its = itemsIn(b), done = its.filter(function (i) { return dm[i.id]; }).length;
-      root.appendChild(h('button', { class: 'btn', type: 'button', onclick: function () { location.hash = '#/b/' + encodeURIComponent(b); } },
-        h('span', null, b), h('span', { class: 'count' }, done + ' of ' + its.length + ' done')));
+      var pct = its.length ? Math.round(100 * done / its.length) : 0;
+      root.appendChild(h('button', { class: 'bcard' + (its.length && done === its.length ? ' alldone' : ''), type: 'button', onclick: function () { location.hash = '#/b/' + encodeURIComponent(b); } },
+        h('span', { class: 'brow' }, h('span', { class: 'bname' }, b), h('span', { class: 'chev', 'aria-hidden': 'true' }, '\u203A')),
+        h('span', { class: 'count' }, done + ' of ' + its.length + ' done'),
+        h('span', { class: 'bar', 'aria-hidden': 'true' }, h('span', { style: 'width:' + pct + '%' }))));
     });
     root.appendChild(h('button', { class: 'btn primary', type: 'button', onclick: function () { location.hash = '#/add'; } }, 'Add extinguisher or AED'));
     root.appendChild(h('button', { class: 'btn quiet', type: 'button', onclick: function () { location.hash = '#/settings'; } }, 'Settings'));
@@ -242,14 +245,14 @@
     var dm = doneMap(), its = itemsIn(b).sort(function (a, c) { return byLabel(a.id, c.id); });
     var done = its.filter(function (i) { return dm[i.id]; }).length;
     var root = h('div');
-    root.appendChild(h('div', { class: 'count', 'aria-live': 'polite' }, done + ' of ' + its.length + ' done'));
+    root.appendChild(h('div', { class: 'count big-count', 'aria-live': 'polite' }, done + ' of ' + its.length + ' done'));
     root.appendChild(h('div', { class: 'bar', 'aria-hidden': 'true' }, h('span', { style: 'width:' + (its.length ? Math.round(100 * done / its.length) : 0) + '%' })));
-    if (!its.length) root.appendChild(h('p', { class: 'muted' }, 'Nothing here yet. Add the first one.'));
+    if (!its.length) root.appendChild(h('div', { class: 'empty' }, h('strong', null, 'Nothing in this building yet'), h('span', null, 'Tap Add at the bottom to enter the first extinguisher or AED.')));
     its.forEach(function (it) {
       var r = dm[it.id], warns = expiryWarnings(it);
       var sub = [it.location, kindOf(it) === AED ? (it.model || 'AED') : [it.type, it.size].filter(Boolean).join(' ')].filter(Boolean).join(' - ');
       root.appendChild(h('button', { class: 'btn', type: 'button', onclick: function () { location.hash = '#/u/' + encodeURIComponent(it.id); } },
-        h('span', null, h('strong', null, it.id), ' ', sub, warns.length ? h('small', null, 'Check dates: ' + warns.join('; ')) : null),
+        h('span', { class: 'ucol' }, h('strong', { class: 'uid' }, it.id), sub ? h('span', { class: 'usub' }, sub) : null, warns.length ? h('small', { class: 'uwarn' }, 'Check dates: ' + warns.join('; ')) : null),
         h('span', { class: 'status ' + (r === 'PASS' ? 'pass' : r === 'FAIL' ? 'fail' : '') }, r === 'PASS' ? 'PASS' : r === 'FAIL' ? 'FAIL' : 'not done')));
     });
     root.appendChild(h('button', { class: 'btn primary', type: 'button', onclick: function () { location.hash = '#/add/' + encodeURIComponent(b); } }, 'Add to ' + b));
