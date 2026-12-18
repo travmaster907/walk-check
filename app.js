@@ -1,0 +1,469 @@
+/* Monthly Check app. Static, no framework. State lives in localStorage; photos in IndexedDB. */
+(function () {
+  'use strict';
+
+  var VERSION = '1.0.0';
+  var KEY = 'smc.v1';
+  var EXT = 'Extinguisher', AED = 'AED';
+  var WARN_DAYS = 60;
+
+  var CHIPS = {};
+  CHIPS[EXT] = ['low pressure', 'pin/seal missing', 'damaged', 'blocked', 'missing', 'wrong spot', 'other'];
+  CHIPS[AED] = ['not showing ready', 'pads expired', 'battery expired/low', 'pads missing', 'cabinet alarm not working', 'damaged', 'missing', 'blocked', 'other'];
+
+  var PASS_TEXT = {};
+  PASS_TEXT[EXT] = 'PASS means: in its place, easy to reach, pin and seal intact, gauge in the green, no damage or corrosion, tag present.';
+  PASS_TEXT[AED] = 'PASS means: status light or screen shows ready, pads sealed and in date, battery in date, cabinet and alarm OK, rescue kit present.';
+
+  var EXT_TYPES = ['ABC', 'CO2', 'Class K', 'Halotron', 'Water', 'Other'];
+
+  // ---------- state ----------
+  function defaults() {
+    return { items: [], buildings: [], checks: [], queue: [], problems: [], settings: { url: '', token: '', name: '' }, lastSync: null, lastError: '' };
+  }
+  function load() {
+    try {
+      var s = JSON.parse(localStorage.getItem(KEY));
+      if (s) return Object.assign(defaults(), s);
+    } catch (e) { /* fall through to defaults */ }
+    return defaults();
+  }
+  var S = load();
+  function save() { localStorage.setItem(KEY, JSON.stringify(S)); }
+
+  // ---------- helpers ----------
+  function pad(n) { return (n < 10 ? '0' : '') + n; }
+  function todayStr(d) { d = d || new Date(); return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); }
+  function timeStr(d) { d = d || new Date(); return pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds()); }
+  function monthStr() { return todayStr().slice(0, 7); }
+  function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
+  function kindOf(it) { return it.kind === AED ? AED : EXT; }
+  function byLabel(a, b) { return a.localeCompare(b, undefined, { sensitivity: 'base' }); }
+  function findItem(id) { return S.items.filter(function (i) { return i.id === id; })[0]; }
+  function connected() { return !!(S.settings.url && S.settings.token); }
+
+  function h(tag, attrs) {
+    var el = document.createElement(tag);
+    if (attrs) Object.keys(attrs).forEach(function (k) {
+      var v = attrs[k];
+      if (v === false || v == null) return;
+      if (k === 'class') el.className = v;
+      else if (k.slice(0, 2) === 'on') el.addEventListener(k.slice(2), v);
+      else el.setAttribute(k, v === true ? '' : v);
+    });
+    for (var i = 2; i < arguments.length; i++) {
+      var c = arguments[i];
+      if (c == null || c === false) continue;
+      el.appendChild(typeof c === 'string' || typeof c === 'number' ? document.createTextNode(String(c)) : c);
+    }
+    return el;
+  }
+
+  function daysUntil(dateStr) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr || '')) return null;
+    var p = dateStr.split('-');
+    var t = new Date(+p[0], +p[1] - 1, +p[2]).getTime();
+    var n = new Date(); n = new Date(n.getFullYear(), n.getMonth(), n.getDate()).getTime();
+    return Math.round((t - n) / 86400000);
+  }
+  // Returns warning strings for an AED's pads/battery, or [] if fine.
+  function expiryWarnings(it) {
+    var out = [];
+    if (kindOf(it) !== AED) return out;
+    [['Pads', it.padExpires], ['Battery', it.batteryExpires]].forEach(function (p) {
+      var d = daysUntil(p[1]);
+      if (d === null) return;
+      if (d < 0) out.push(p[0] + ' expired ' + p[1] + ' (' + (-d) + ' days ago)');
+      else if (d <= WARN_DAYS) out.push(p[0] + ' expire ' + (d === 0 ? 'today' : 'in ' + d + ' days') + ' (' + p[1] + ')');
+    });
+    return out;
+  }
+
+  // ---------- done map (this month, latest check wins) ----------
+  function doneMap() {
+    var m = {}, pre = monthStr();
+    S.checks.forEach(function (c) { if ((c.date || '').indexOf(pre) === 0) m[c.id] = c.result; });
+    return m;
+  }
+  function pruneChecks() {
+    var pre = monthStr();
+    S.checks = S.checks.filter(function (c) { return (c.date || '').indexOf(pre) === 0; });
+  }
+
+  // ---------- toast ----------
+  var toastTimer;
+  function toast(msg) {
+    var t = document.getElementById('toast');
+    t.textContent = msg; t.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { t.hidden = true; }, 2500);
+  }
+
+  // ---------- photos (IndexedDB) ----------
+  function idb() {
+    return new Promise(function (res, rej) {
+      var r = indexedDB.open('smc-photos', 1);
+      r.onupgradeneeded = function () { r.result.createObjectStore('photos'); };
+      r.onsuccess = function () { res(r.result); };
+      r.onerror = function () { rej(r.error); };
+    });
+  }
+  function photoPut(name, blob) {
+    return idb().then(function (db) {
+      return new Promise(function (res, rej) {
+        var tx = db.transaction('photos', 'readwrite');
+        tx.objectStore('photos').put(blob, name);
+        tx.oncomplete = res; tx.onerror = function () { rej(tx.error); };
+      });
+    });
+  }
+  function shrink(file) {
+    return createImageBitmap(file).then(function (bmp) {
+      var max = 1280, sc = Math.min(1, max / Math.max(bmp.width, bmp.height));
+      var c = document.createElement('canvas');
+      c.width = Math.round(bmp.width * sc); c.height = Math.round(bmp.height * sc);
+      c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+      return new Promise(function (res) { c.toBlob(res, 'image/jpeg', 0.8); });
+    });
+  }
+
+  // ---------- network ----------
+  function api(method, payload) {
+    var ctl = new AbortController();
+    var timer = setTimeout(function () { ctl.abort(); }, 20000);
+    var opts = { method: method, redirect: 'follow', signal: ctl.signal };
+    var url = S.settings.url;
+    if (method === 'POST') {
+      // text/plain keeps this a "simple" request, so the browser skips the CORS preflight Apps Script can't answer.
+      opts.headers = { 'Content-Type': 'text/plain;charset=utf-8' };
+      opts.body = JSON.stringify(Object.assign({ token: S.settings.token }, payload));
+    } else {
+      url += (url.indexOf('?') < 0 ? '?' : '&') + 'action=items&month=' + encodeURIComponent(monthStr()) + '&token=' + encodeURIComponent(S.settings.token);
+    }
+    return fetch(url, opts).then(function (r) { return r.json(); }).then(function (j) {
+      clearTimeout(timer);
+      if (!j || j.ok !== true) { var e = new Error((j && j.error) || 'Bad reply'); e.fatal = true; throw e; }
+      return j;
+    }, function (e) { clearTimeout(timer); throw e; });
+  }
+
+  var flushing = false;
+  function flush() {
+    if (flushing || !connected() || !S.queue.length) return Promise.resolve();
+    flushing = true; renderBadge();
+    function loop() {
+      var batch = S.queue.slice(0, 25);
+      if (!batch.length) return Promise.resolve();
+      return api('POST', { entries: batch.map(function (q) { return { qid: q.qid, kind: q.kind, row: q.row }; }) }).then(function (j) {
+        var done = {};
+        (j.results || []).forEach(function (r) {
+          done[r.qid] = true;
+          if (r.status === 'conflict') {
+            var q = batch.filter(function (b) { return b.qid === r.qid; })[0];
+            S.problems.push({ qid: r.qid, kind: q.kind, row: q.row, msg: r.message || 'Conflict' });
+          }
+        });
+        S.queue = S.queue.filter(function (q) { return !done[q.qid]; });
+        S.lastError = '';
+        save();
+        if (batch.every(function (b) { return done[b.qid]; })) return loop();
+      });
+    }
+    return loop().catch(function (e) { S.lastError = e.message || 'Offline'; save(); })
+      .then(function () { flushing = false; softRender(); });
+  }
+
+  function pull() {
+    if (!connected()) return Promise.resolve();
+    return api('GET').then(function (j) {
+      var ids = {};
+      var items = (j.items || []).map(function (i) { ids[i.id] = true; return i; });
+      S.queue.forEach(function (q) { if (q.kind === 'item' && !ids[q.row.id]) items.push(q.row); });
+      S.items = items;
+      if (j.buildings && j.buildings.length) S.buildings = j.buildings;
+      var server = (j.month || []).map(function (m) { return { id: m.id, result: m.result, date: m.date }; });
+      S.checks = server.concat(S.checks.filter(function (c) { return S.queue.some(function (q) { return q.kind === 'check' && q.row.itemId === c.id; }); }));
+      pruneChecks();
+      S.lastSync = new Date().toISOString(); S.lastError = '';
+      save(); softRender();
+    }).catch(function (e) { S.lastError = e.message || 'Offline'; save(); renderBadge(); });
+  }
+  function syncAll() { return flush().then(function () { if (!S.queue.length) return pull(); }); }
+
+  // ---------- badge ----------
+  function renderBadge() {
+    var b = document.getElementById('badge');
+    var n = S.queue.length, p = S.problems.length;
+    b.className = 'badge';
+    if (p) { b.textContent = p + ' stuck'; b.classList.add('stuck'); }
+    else if (n) { b.textContent = 'Waiting to send: ' + n; b.classList.add('waiting'); }
+    else if (!connected()) b.textContent = 'Not connected';
+    else b.textContent = 'All sent';
+    b.onclick = function () { location.hash = '#/settings'; };
+  }
+
+  // ---------- views ----------
+  var main = document.getElementById('main');
+  var titleEl = document.getElementById('title');
+  var backEl = document.getElementById('back');
+  var failDraft = null; // {id, chips:[], photoName, photoBlob, note}
+
+  function setHead(title, back) {
+    titleEl.textContent = title; document.title = title + ' - Extinguisher Check';
+    backEl.hidden = !back; backEl.onclick = function () { history.length > 1 ? history.back() : (location.hash = back); };
+  }
+
+  function buildingNames() {
+    var set = {};
+    S.buildings.forEach(function (b) { set[b] = true; });
+    S.items.forEach(function (i) { if (i.building) set[i.building] = true; });
+    return Object.keys(set).sort(byLabel);
+  }
+  function itemsIn(b) { return S.items.filter(function (i) { return i.building === b; }); }
+
+  function viewHome() {
+    setHead('Pick a building', null);
+    var dm = doneMap(), root = h('div');
+    if (!connected()) root.appendChild(h('div', { class: 'note' }, 'Sync is not set up yet. You can still check and add units; they wait on this phone. Set it up in Settings.'));
+    var names = buildingNames();
+    if (!names.length) root.appendChild(h('p', { class: 'muted' }, 'No buildings yet. Open Settings and tap Sync now.'));
+    names.forEach(function (b) {
+      var its = itemsIn(b), done = its.filter(function (i) { return dm[i.id]; }).length;
+      root.appendChild(h('button', { class: 'btn', type: 'button', onclick: function () { location.hash = '#/b/' + encodeURIComponent(b); } },
+        h('span', null, b), h('span', { class: 'count' }, done + ' of ' + its.length + ' done')));
+    });
+    root.appendChild(h('button', { class: 'btn primary', type: 'button', onclick: function () { location.hash = '#/add'; } }, 'Add extinguisher or AED'));
+    root.appendChild(h('button', { class: 'btn quiet', type: 'button', onclick: function () { location.hash = '#/settings'; } }, 'Settings'));
+    main.replaceChildren(root);
+  }
+
+  function viewBuilding(b) {
+    setHead(b, '#/');
+    var dm = doneMap(), its = itemsIn(b).sort(function (a, c) { return byLabel(a.id, c.id); });
+    var done = its.filter(function (i) { return dm[i.id]; }).length;
+    var root = h('div');
+    root.appendChild(h('div', { class: 'count', 'aria-live': 'polite' }, done + ' of ' + its.length + ' done'));
+    root.appendChild(h('div', { class: 'bar', 'aria-hidden': 'true' }, h('span', { style: 'width:' + (its.length ? Math.round(100 * done / its.length) : 0) + '%' })));
+    if (!its.length) root.appendChild(h('p', { class: 'muted' }, 'Nothing here yet. Add the first one.'));
+    its.forEach(function (it) {
+      var r = dm[it.id], warns = expiryWarnings(it);
+      var sub = [it.location, kindOf(it) === AED ? (it.model || 'AED') : [it.type, it.size].filter(Boolean).join(' ')].filter(Boolean).join(' - ');
+      root.appendChild(h('button', { class: 'btn', type: 'button', onclick: function () { location.hash = '#/u/' + encodeURIComponent(it.id); } },
+        h('span', null, h('strong', null, it.id), ' ', sub, warns.length ? h('small', null, 'Check dates: ' + warns.join('; ')) : null),
+        h('span', { class: 'status ' + (r === 'PASS' ? 'pass' : r === 'FAIL' ? 'fail' : '') }, r === 'PASS' ? 'PASS' : r === 'FAIL' ? 'FAIL' : 'not done')));
+    });
+    root.appendChild(h('button', { class: 'btn primary', type: 'button', onclick: function () { location.hash = '#/add/' + encodeURIComponent(b); } }, 'Add to ' + b));
+    main.replaceChildren(root);
+  }
+
+  function enqueue(kind, row) {
+    S.queue.push({ qid: uid(), kind: kind, row: row });
+    save(); renderBadge(); flush();
+  }
+
+  function recordCheck(it, result, reason, photoName, note) {
+    var now = new Date(), d = todayStr(now), t = timeStr(now);
+    var row = { date: d, time: t, itemId: it.id, building: it.building, location: it.location, result: result,
+      failReason: reason || '', photoName: photoName || '', checkedBy: S.settings.name || '', note: note || '', kind: kindOf(it) };
+    S.checks.push({ id: it.id, result: result, date: d });
+    enqueue('check', row);
+  }
+
+  function viewUnit(id) {
+    var it = findItem(id);
+    if (!it) { location.hash = '#/'; return; }
+    var kind = kindOf(it);
+    setHead(it.id, '#/b/' + encodeURIComponent(it.building));
+    if (!failDraft || failDraft.id !== id) failDraft = null;
+    var root = h('div'), dm = doneMap();
+    var detail = kind === AED
+      ? [it.model && ('Model: ' + it.model), it.padExpires && ('Pads expire: ' + it.padExpires), it.batteryExpires && ('Battery expires: ' + it.batteryExpires)]
+      : [[it.type, it.size].filter(Boolean).join(' ')];
+    var card = h('div', { class: 'card' }, h('h2', null, it.location || '(no location)'), h('div', { class: 'muted' }, it.building));
+    detail.filter(Boolean).forEach(function (d) { card.appendChild(h('div', null, d)); });
+    if (dm[it.id]) card.appendChild(h('div', { class: 'muted' }, 'This month: ' + dm[it.id]));
+    root.appendChild(card);
+    expiryWarnings(it).forEach(function (w) { root.appendChild(h('div', { class: 'note', role: 'alert' }, 'Warning: ' + w)); });
+    root.appendChild(h('p', { class: 'muted' }, PASS_TEXT[kind]));
+
+    if (!failDraft) {
+      var noteIn = h('input', { id: 'note', type: 'text', autocomplete: 'off' });
+      root.appendChild(h('label', { for: 'note' }, 'Note (optional)'));
+      root.appendChild(noteIn);
+      root.appendChild(h('div', { class: 'big-row' },
+        h('button', { class: 'big pass', type: 'button', onclick: function () {
+          recordCheck(it, 'PASS', '', '', noteIn.value.trim());
+          toast(it.id + ' PASS saved');
+          location.hash = '#/b/' + encodeURIComponent(it.building);
+        } }, '✓ PASS'),
+        h('button', { class: 'big fail', type: 'button', onclick: function () {
+          failDraft = { id: id, chips: [], photoName: '', photoBlob: null, note: noteIn.value.trim() }; viewUnit(id);
+        } }, '✕ FAIL')));
+    } else {
+      root.appendChild(h('h2', null, 'Why did it fail?'));
+      var chips = h('div', { class: 'chips', role: 'group', 'aria-label': 'Fail reasons' });
+      CHIPS[kind].forEach(function (c) {
+        var on = failDraft.chips.indexOf(c) >= 0;
+        chips.appendChild(h('button', { class: 'chip', type: 'button', 'aria-pressed': on ? 'true' : 'false', onclick: function () {
+          var i = failDraft.chips.indexOf(c);
+          if (i >= 0) failDraft.chips.splice(i, 1); else failDraft.chips.push(c);
+          viewUnit(id);
+        } }, c));
+      });
+      root.appendChild(chips);
+      var photoIn = h('input', { id: 'photo', type: 'file', accept: 'image/*', capture: 'environment' });
+      photoIn.addEventListener('change', function () {
+        var f = photoIn.files && photoIn.files[0]; if (!f) return;
+        shrink(f).then(function (blob) {
+          var n = new Date();
+          failDraft.photoName = it.id + '_' + todayStr(n) + '_' + timeStr(n).replace(/:/g, '') + '.jpg';
+          failDraft.photoBlob = blob; viewUnit(id);
+        }).catch(function () { toast('Could not read that photo'); });
+      });
+      root.appendChild(h('label', { for: 'photo' }, 'Photo (optional, stays on this phone)'));
+      root.appendChild(photoIn);
+      if (failDraft.photoBlob) {
+        var url = URL.createObjectURL(failDraft.photoBlob);
+        root.appendChild(h('img', { class: 'thumb', src: url, alt: 'Photo of ' + it.id + ' for the fail report' }));
+        root.appendChild(h('div', { class: 'muted' }, 'Saved as ' + failDraft.photoName));
+      }
+      var noteIn2 = h('input', { id: 'note2', type: 'text', value: failDraft.note, autocomplete: 'off' });
+      root.appendChild(h('label', { for: 'note2' }, 'Note (optional)'));
+      root.appendChild(noteIn2);
+      root.appendChild(h('button', { class: 'btn primary', type: 'button', style: 'margin-top:14px;min-height:64px', onclick: function () {
+        if (!failDraft.chips.length) { toast('Tap at least one reason'); return; }
+        var d = failDraft, go = function () {
+          recordCheck(it, 'FAIL', d.chips.join('; '), d.photoName, noteIn2.value.trim());
+          failDraft = null; toast(it.id + ' FAIL saved');
+          location.hash = '#/b/' + encodeURIComponent(it.building);
+        };
+        if (d.photoBlob) photoPut(d.photoName, d.photoBlob).then(go, function () { d.photoName = ''; toast('Photo not saved, check saved without it'); go(); });
+        else go();
+      } }, 'Save FAIL'));
+      root.appendChild(h('button', { class: 'btn quiet', type: 'button', onclick: function () { failDraft = null; viewUnit(id); } }, 'Cancel'));
+    }
+    main.replaceChildren(root);
+  }
+
+  function nextId(prefix) {
+    var max = 0;
+    S.items.concat(S.queue.filter(function (q) { return q.kind === 'item'; }).map(function (q) { return q.row; })).forEach(function (i) {
+      var m = new RegExp('^' + prefix + '-(\\d+)$').exec(i.id || '');
+      if (m) max = Math.max(max, +m[1]);
+    });
+    return prefix + '-' + pad(max + 1);
+  }
+
+  var addDraft = { kind: EXT };
+  function viewAdd(preBuilding) {
+    setHead('Add a unit', '#/');
+    var names = buildingNames();
+    if (preBuilding) addDraft.building = preBuilding;
+    var root = h('div'), msg = h('div', { id: 'addmsg', 'aria-live': 'polite' });
+    var kind = addDraft.kind;
+    var kSel = h('select', { id: 'kind' }, h('option', { value: EXT }, 'Extinguisher'), h('option', { value: AED }, 'AED'));
+    kSel.value = kind;
+    kSel.addEventListener('change', function () { addDraft.kind = kSel.value; viewAdd(); });
+    var bSel = h('select', { id: 'bld' });
+    names.forEach(function (n) { bSel.appendChild(h('option', { value: n }, n)); });
+    if (addDraft.building) bSel.value = addDraft.building;
+    var loc = h('input', { id: 'loc', type: 'text', autocomplete: 'off' });
+    root.appendChild(h('label', { for: 'kind' }, 'What is it?')); root.appendChild(kSel);
+    root.appendChild(h('label', { for: 'bld' }, 'Building')); root.appendChild(bSel);
+    root.appendChild(h('label', { for: 'loc' }, 'Location (like "Hall by room 12")')); root.appendChild(loc);
+    var typeSel, sizeIn, modelIn, padIn, batIn;
+    if (kind === EXT) {
+      typeSel = h('select', { id: 'typ' }); EXT_TYPES.forEach(function (t) { typeSel.appendChild(h('option', { value: t }, t)); });
+      sizeIn = h('input', { id: 'siz', type: 'text', placeholder: '5 lb', autocomplete: 'off' });
+      root.appendChild(h('label', { for: 'typ' }, 'Type')); root.appendChild(typeSel);
+      root.appendChild(h('label', { for: 'siz' }, 'Size (like 5 lb)')); root.appendChild(sizeIn);
+    } else {
+      modelIn = h('input', { id: 'mdl', type: 'text', autocomplete: 'off' });
+      padIn = h('input', { id: 'pad', type: 'date' });
+      batIn = h('input', { id: 'bat', type: 'date' });
+      root.appendChild(h('label', { for: 'mdl' }, 'Model')); root.appendChild(modelIn);
+      root.appendChild(h('label', { for: 'pad' }, 'Pad expiration date')); root.appendChild(padIn);
+      root.appendChild(h('label', { for: 'bat' }, 'Battery expiration date')); root.appendChild(batIn);
+    }
+    root.appendChild(msg);
+    root.appendChild(h('button', { class: 'btn primary', type: 'button', style: 'margin-top:14px', onclick: function () {
+      if (!bSel.value) { msg.textContent = 'Pick a building first. Open Settings and tap Sync now if the list is empty.'; return; }
+      if (!loc.value.trim()) { msg.textContent = 'Type where it is.'; loc.focus(); return; }
+      var row = { id: nextId(kind === AED ? 'AED' : 'FE'), building: bSel.value, location: loc.value.trim(), kind: kind, added: todayStr(),
+        type: kind === AED ? 'AED' : typeSel.value, size: kind === AED ? '' : sizeIn.value.trim(),
+        model: kind === AED ? modelIn.value.trim() : '', padExpires: kind === AED ? padIn.value : '', batteryExpires: kind === AED ? batIn.value : '' };
+      var dup = S.items.filter(function (i) {
+        return kindOf(i) === kind && i.building === row.building && i.location.toLowerCase() === row.location.toLowerCase() && i.type === row.type && i.size === row.size;
+      })[0];
+      if (dup && !confirm(dup.id + ' is already at ' + row.location + ' with the same type. Add another one anyway?')) return;
+      S.items.push(row); enqueue('item', row);
+      addDraft.building = row.building;
+      toast('Saved ' + row.id + '. Add the next one.');
+      viewAdd();
+    } }, 'Save'));
+    root.appendChild(h('button', { class: 'btn quiet', type: 'button', onclick: function () { location.hash = '#/b/' + encodeURIComponent(bSel.value || ''); } }, 'Done adding'));
+    main.replaceChildren(root);
+  }
+
+  function viewSettings() {
+    setHead('Settings', '#/');
+    var root = h('div');
+    var url = h('input', { id: 's-url', type: 'url', value: S.settings.url, autocomplete: 'off', autocapitalize: 'off' });
+    var tok = h('input', { id: 's-tok', type: 'text', value: S.settings.token, autocomplete: 'off', autocapitalize: 'off' });
+    var nm = h('input', { id: 's-name', type: 'text', value: S.settings.name, autocomplete: 'name' });
+    var status = h('div', { class: 'muted', 'aria-live': 'polite' },
+      (S.lastSync ? 'Last sync: ' + new Date(S.lastSync).toLocaleString() : 'Never synced') + (S.lastError ? '. Last problem: ' + S.lastError : ''));
+    root.appendChild(h('label', { for: 's-url' }, 'Sync address (Web app URL)')); root.appendChild(url);
+    root.appendChild(h('label', { for: 's-tok' }, 'Passcode')); root.appendChild(tok);
+    root.appendChild(h('label', { for: 's-name' }, 'Checked by (your name)')); root.appendChild(nm);
+    root.appendChild(h('button', { class: 'btn primary', type: 'button', style: 'margin-top:14px', onclick: function () {
+      S.settings = { url: url.value.trim(), token: tok.value.trim(), name: nm.value.trim() }; save();
+      status.textContent = 'Saved. Syncing...'; renderBadge();
+      syncAll().then(function () { viewSettings(); });
+    } }, 'Save and sync now'));
+    root.appendChild(h('div', { style: 'margin-top:12px' }, status));
+    root.appendChild(h('p', null, 'Waiting to send: ' + S.queue.length));
+    if (S.problems.length) {
+      root.appendChild(h('div', { class: 'note', role: 'alert' }, 'These could not be added to the Sheet (the ID is already used there with different details). Fix the Sheet, then clear this list.'));
+      S.problems.forEach(function (p) { root.appendChild(h('div', { class: 'card' }, p.kind + ' ' + (p.row.id || p.row.itemId) + ': ' + p.msg)); });
+      root.appendChild(h('button', { class: 'btn', type: 'button', onclick: function () { S.problems = []; save(); renderBadge(); viewSettings(); } }, 'Clear this list'));
+    }
+    root.appendChild(h('p', { class: 'muted' }, 'Version ' + VERSION));
+    main.replaceChildren(root);
+  }
+
+  function render() {
+    renderBadge();
+    var hash = location.hash || '#/', parts = hash.replace(/^#\//, '').split('/');
+    var arg = parts[1] ? decodeURIComponent(parts[1]) : '';
+    switch (parts[0]) {
+      case 'b': viewBuilding(arg); break;
+      case 'u': viewUnit(arg); break;
+      case 'add': viewAdd(arg); break;
+      case 'settings': viewSettings(); break;
+      default: viewHome();
+    }
+  }
+
+  // After a background sync, redraw only list screens so a half-typed note or form is never wiped.
+  function softRender() {
+    var hash = location.hash || '#/';
+    if (hash === '#/' || hash.indexOf('#/b/') === 0) render(); else renderBadge();
+  }
+
+  // Re-render on navigation only; flush/pull call render() themselves when data changes.
+  window.addEventListener('hashchange', function () { render(); main.focus(); window.scrollTo(0, 0); });
+  window.addEventListener('online', syncAll);
+  document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'visible') syncAll(); });
+  setInterval(function () { if (S.queue.length) flush(); }, 30000);
+
+  // Test hook: lets the browser tests read state without poking at storage.
+  window.__smc = { state: function () { return S; }, flush: flush, pull: pull, version: VERSION };
+
+  pruneChecks(); save(); render();
+  syncAll();
+
+  if ('serviceWorker' in navigator && location.protocol.indexOf('http') === 0) {
+    navigator.serviceWorker.register('sw.js').catch(function () { /* app still works, just no offline start */ });
+  }
+})();
