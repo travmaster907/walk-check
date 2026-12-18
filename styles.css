@@ -39,8 +39,10 @@ main { padding: 16px 14px; padding-bottom: max(28px, env(safe-area-inset-bottom)
 .btn:disabled { opacity: .55; }
 
 /* home building cards */
-.bcard { display: flex; flex-direction: column; gap: 6px; width: 100%; padding: 16px; margin: 0 0 12px; border: 1px solid var(--line); border-left: 6px solid var(--accent); border-radius: 14px; background: var(--card); color: var(--ink); font: inherit; text-align: left; cursor: pointer; box-shadow: var(--shadow); transition: transform .08s ease-out, background-color .12s; }
-.bcard.alldone { border-left-color: var(--pass); }
+.bcard { display: flex; flex-direction: column; gap: 6px; width: 100%; padding: 16px; margin: 0 0 12px; border: 1px solid var(--line); border-radius: 14px; background: var(--card); color: var(--ink); font: inherit; text-align: left; cursor: pointer; box-shadow: var(--shadow); transition: transform .08s ease-out, background-color .12s; }
+.gh { margin: 22px 0 10px; font-size: .95rem; font-weight: 800; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+.tag { margin-left: auto; padding: 3px 10px; border-radius: 12px; font-size: .8rem; font-weight: 800; white-space: nowrap; }
+.tag.ok { background: var(--pass); color: #fff; }
 .brow { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .bname { font-size: 1.35rem; font-weight: 800; line-height: 1.2; letter-spacing: -.01em; }
 .chev { font-size: 2rem; line-height: 1; color: var(--muted); }
@@ -56,7 +58,9 @@ main { padding: 16px 14px; padding-bottom: max(28px, env(safe-area-inset-bottom)
 .uid { display: block; font-size: 1.25rem; font-weight: 800; line-height: 1.2; }
 .ucol { display: block; min-width: 0; }
 .usub { display: block; margin-top: 2px; font-weight: 500; color: var(--muted); font-size: .95rem; }
-.uwarn { margin-top: 4px; padding-left: 8px; border-left: 4px solid var(--warnline); color: var(--ink); font-weight: 600; }
+.uwarn { display: block; width: fit-content; max-width: 100%; margin-top: 6px; padding: 4px 10px; border-radius: 8px; background: #ffe8a3; color: #1c1c1c; font-size: .9rem; font-weight: 700; }
+.uwarn.over { background: #f4c7c3; }
+.btn .uwarn { color: #1c1c1c; font-weight: 700; }
 .status { min-width: 74px; padding: 6px 10px; border-radius: 10px; border: 2px solid var(--line); text-align: center; font-size: .85rem; font-weight: 800; letter-spacing: .03em; white-space: nowrap; color: var(--muted); }
 .status.pass { background: var(--pass); border-color: var(--pass); color: #fff; }
 .status.fail { background: var(--fail); border-color: var(--fail); color: #fff; }
@@ -82,8 +86,8 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 .chip[aria-pressed="true"] { border-color: var(--fail); background: var(--fail); color: #fff; font-weight: 700; }
 .chip[aria-pressed="true"]::before { content: "\2713\00a0"; }
 
-/* warnings: neutral card, amber edge, words carry the meaning */
-.note { padding: 12px 14px; border: 1px solid var(--line); border-left: 6px solid var(--warnline); border-radius: 10px; background: var(--card); color: var(--ink); font-weight: 600; margin-bottom: 12px; }
+/* warnings: neutral card, full amber outline (no edge stripe), warning icon + words carry the meaning */
+.note { padding: 12px 14px; border: 2px solid var(--warnline); border-radius: 10px; background: var(--card); color: var(--ink); font-weight: 600; margin-bottom: 12px; }
 .empty { display: flex; flex-direction: column; gap: 4px; padding: 20px 16px; margin-bottom: 12px; border: 2px dashed var(--line); border-radius: 14px; color: var(--muted); text-align: center; }
 .empty strong { color: var(--ink); font-size: 1.15rem; }
 .thumb { max-width: 100%; max-height: 220px; border-radius: 10px; display: block; margin: 8px 0; }

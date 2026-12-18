@@ -2,10 +2,11 @@
 (function () {
   'use strict';
 
-  var VERSION = '1.1.0';
+  var VERSION = '1.2.0';
   var KEY = 'smc.v1';
   var EXT = 'Extinguisher', AED = 'AED';
   var WARN_DAYS = 60;
+  var GROUPS = ['Buildings', 'Fleet'];
 
   var CHIPS = {};
   CHIPS[EXT] = ['low pressure', 'pin/seal missing', 'damaged', 'blocked', 'missing', 'wrong spot', 'other'];
@@ -19,7 +20,7 @@
 
   // ---------- state ----------
   function defaults() {
-    return { items: [], buildings: [], checks: [], queue: [], problems: [], settings: { url: '', token: '', name: '' }, lastSync: null, lastError: '' };
+    return { items: [], buildings: [], places: [], checks: [], queue: [], problems: [], settings: { url: '', token: '', name: '' }, lastSync: null, lastError: '' };
   }
   function load() {
     try {
@@ -76,6 +77,24 @@
       if (d < 0) out.push(p[0] + ' expired ' + p[1] + ' (' + (-d) + ' days ago)');
       else if (d <= WARN_DAYS) out.push(p[0] + ' expire ' + (d === 0 ? 'today' : 'in ' + d + ' days') + ' (' + p[1] + ')');
     });
+    return out;
+  }
+
+  // Extinguisher annual: due one year after the date on the tag. Returns {over, text} when overdue or within 60 days, else null.
+  function annualInfo(it) {
+    if (kindOf(it) !== EXT || daysUntil(it.lastAnnual) === null) return null;
+    var p = it.lastAnnual.split('-'), due = new Date(+p[0] + 1, +p[1] - 1, +p[2]);
+    var dueStr = todayStr(due), d = daysUntil(dueStr);
+    if (d < 0) return { over: true, text: 'Annual OVERDUE: was due ' + dueStr + ' (' + (-d) + ' days ago)' };
+    if (d <= WARN_DAYS) return { over: false, text: 'Annual due soon: due ' + dueStr + (d === 0 ? ' (today)' : ' (in ' + d + ' days)') };
+    return null;
+  }
+  // Every warning for a unit as {over, text}: AED pads/battery, extinguisher annual.
+  function unitWarnings(it) {
+    var out = [], ex = expiryWarnings(it);
+    if (ex.length) out.push({ over: ex.some(function (w) { return /expired/.test(w); }), text: 'Check dates: ' + ex.join('; ') });
+    var a = annualInfo(it);
+    if (a) out.push(a);
     return out;
   }
 
@@ -180,7 +199,10 @@
       var items = (j.items || []).map(function (i) { ids[i.id] = true; return i; });
       S.queue.forEach(function (q) { if (q.kind === 'item' && !ids[q.row.id]) items.push(q.row); });
       S.items = items;
-      if (j.buildings && j.buildings.length) S.buildings = j.buildings;
+      var places = (j.places && j.places.length) ? j.places.slice() : (j.buildings || []).map(function (n) { return { name: n, group: 'Buildings' }; });
+      var have = {}; places.forEach(function (p) { have[p.name.toLowerCase()] = true; });
+      S.queue.forEach(function (q) { if (q.kind === 'place' && !have[q.row.name.toLowerCase()]) places.push(q.row); });
+      if (places.length) S.places = places;
       var server = (j.month || []).map(function (m) { return { id: m.id, result: m.result, date: m.date }; });
       S.checks = server.concat(S.checks.filter(function (c) { return S.queue.some(function (q) { return q.kind === 'check' && q.row.itemId === c.id; }); }));
       pruneChecks();
@@ -213,29 +235,42 @@
     backEl.hidden = !back; backEl.onclick = function () { history.length > 1 ? history.back() : (location.hash = back); };
   }
 
-  function buildingNames() {
+  // All places as {name, group}. Older saved data (a plain buildings list) and units whose place is missing from the list count as Buildings.
+  function placeList() {
+    var seen = {}, out = [];
+    function add(name, group) { if (name && !seen[name.toLowerCase()]) { seen[name.toLowerCase()] = true; out.push({ name: name, group: group || 'Buildings' }); } }
+    S.places.forEach(function (p) { add(p.name, p.group); });
+    S.buildings.forEach(function (b) { add(b, 'Buildings'); });
+    S.items.forEach(function (i) { add(i.building, 'Buildings'); });
+    return out.sort(function (a, b) { return byLabel(a.name, b.name); });
+  }
+  function buildingNames() { return placeList().map(function (p) { return p.name; }); }
+  function groupNames(list) {
     var set = {};
-    S.buildings.forEach(function (b) { set[b] = true; });
-    S.items.forEach(function (i) { if (i.building) set[i.building] = true; });
-    return Object.keys(set).sort(byLabel);
+    list.forEach(function (p) { set[p.group] = true; });
+    return GROUPS.filter(function (g) { return set[g]; }).concat(Object.keys(set).filter(function (g) { return GROUPS.indexOf(g) < 0; }).sort(byLabel));
   }
   function itemsIn(b) { return S.items.filter(function (i) { return i.building === b; }); }
 
   function viewHome() {
-    setHead('Pick a building', null);
+    setHead('Pick a place', null);
     var dm = doneMap(), root = h('div');
     if (!connected()) root.appendChild(h('div', { class: 'note' }, 'Sync is not set up yet. You can still check and add units; they wait on this phone. Set it up in Settings.'));
-    var names = buildingNames();
-    if (!names.length) root.appendChild(h('div', { class: 'empty' }, h('strong', null, 'No buildings yet'), h('span', null, 'Open Settings, then tap Sync now to load your buildings from the Sheet.')));
-    names.forEach(function (b) {
-      var its = itemsIn(b), done = its.filter(function (i) { return dm[i.id]; }).length;
-      var pct = its.length ? Math.round(100 * done / its.length) : 0;
-      root.appendChild(h('button', { class: 'bcard' + (its.length && done === its.length ? ' alldone' : ''), type: 'button', onclick: function () { location.hash = '#/b/' + encodeURIComponent(b); } },
-        h('span', { class: 'brow' }, h('span', { class: 'bname' }, b), h('span', { class: 'chev', 'aria-hidden': 'true' }, '\u203A')),
-        h('span', { class: 'count' }, done + ' of ' + its.length + ' done'),
-        h('span', { class: 'bar', 'aria-hidden': 'true' }, h('span', { style: 'width:' + pct + '%' }))));
+    var list = placeList();
+    if (!list.length) root.appendChild(h('div', { class: 'empty' }, h('strong', null, 'No places yet'), h('span', null, 'Open Settings, then tap Sync now to load your places from the Sheet.')));
+    groupNames(list).forEach(function (g) {
+      root.appendChild(h('h2', { class: 'gh' }, g));
+      list.filter(function (p) { return p.group === g; }).forEach(function (p) {
+        var b = p.name, its = itemsIn(b), done = its.filter(function (i) { return dm[i.id]; }).length;
+        var pct = its.length ? Math.round(100 * done / its.length) : 0, all = its.length && done === its.length;
+        root.appendChild(h('button', { class: 'bcard', type: 'button', onclick: function () { location.hash = '#/b/' + encodeURIComponent(b); } },
+          h('span', { class: 'brow' }, h('span', { class: 'bname' }, b), all ? h('span', { class: 'tag ok' }, '\u2713 All done') : null, h('span', { class: 'chev', 'aria-hidden': 'true' }, '\u203A')),
+          h('span', { class: 'count' }, done + ' of ' + its.length + ' done'),
+          h('span', { class: 'bar', 'aria-hidden': 'true' }, h('span', { style: 'width:' + pct + '%' }))));
+      });
     });
     root.appendChild(h('button', { class: 'btn primary', type: 'button', onclick: function () { location.hash = '#/add'; } }, 'Add extinguisher or AED'));
+    root.appendChild(h('button', { class: 'btn', type: 'button', style: 'justify-content:center', onclick: function () { location.hash = '#/place'; } }, 'Add a place'));
     root.appendChild(h('button', { class: 'btn quiet', type: 'button', onclick: function () { location.hash = '#/settings'; } }, 'Settings'));
     main.replaceChildren(root);
   }
@@ -247,12 +282,14 @@
     var root = h('div');
     root.appendChild(h('div', { class: 'count big-count', 'aria-live': 'polite' }, done + ' of ' + its.length + ' done'));
     root.appendChild(h('div', { class: 'bar', 'aria-hidden': 'true' }, h('span', { style: 'width:' + (its.length ? Math.round(100 * done / its.length) : 0) + '%' })));
-    if (!its.length) root.appendChild(h('div', { class: 'empty' }, h('strong', null, 'Nothing in this building yet'), h('span', null, 'Tap Add at the bottom to enter the first extinguisher or AED.')));
+    if (!its.length) root.appendChild(h('div', { class: 'empty' }, h('strong', null, 'Nothing here yet'), h('span', null, 'Tap Add at the bottom to enter the first extinguisher or AED.')));
     its.forEach(function (it) {
-      var r = dm[it.id], warns = expiryWarnings(it);
+      var r = dm[it.id], warns = unitWarnings(it);
       var sub = [it.location, kindOf(it) === AED ? (it.model || 'AED') : [it.type, it.size].filter(Boolean).join(' ')].filter(Boolean).join(' - ');
+      var ucol = h('span', { class: 'ucol' }, h('strong', { class: 'uid' }, it.id), sub ? h('span', { class: 'usub' }, sub) : null);
+      warns.forEach(function (w) { ucol.appendChild(h('small', { class: 'uwarn' + (w.over ? ' over' : '') }, '\u26A0\uFE0E ' + w.text)); });
       root.appendChild(h('button', { class: 'btn', type: 'button', onclick: function () { location.hash = '#/u/' + encodeURIComponent(it.id); } },
-        h('span', { class: 'ucol' }, h('strong', { class: 'uid' }, it.id), sub ? h('span', { class: 'usub' }, sub) : null, warns.length ? h('small', { class: 'uwarn' }, 'Check dates: ' + warns.join('; ')) : null),
+        ucol,
         h('span', { class: 'status ' + (r === 'PASS' ? 'pass' : r === 'FAIL' ? 'fail' : '') }, r === 'PASS' ? 'PASS' : r === 'FAIL' ? 'FAIL' : 'not done')));
     });
     root.appendChild(h('button', { class: 'btn primary', type: 'button', onclick: function () { location.hash = '#/add/' + encodeURIComponent(b); } }, 'Add to ' + b));
@@ -281,12 +318,14 @@
     var root = h('div'), dm = doneMap();
     var detail = kind === AED
       ? [it.model && ('Model: ' + it.model), it.padExpires && ('Pads expire: ' + it.padExpires), it.batteryExpires && ('Battery expires: ' + it.batteryExpires)]
-      : [[it.type, it.size].filter(Boolean).join(' ')];
+      : [[it.type, it.size].filter(Boolean).join(' '), it.lastAnnual && ('Last annual: ' + it.lastAnnual)];
     var card = h('div', { class: 'card' }, h('h2', null, it.location || '(no location)'), h('div', { class: 'muted' }, it.building));
     detail.filter(Boolean).forEach(function (d) { card.appendChild(h('div', null, d)); });
     if (dm[it.id]) card.appendChild(h('div', { class: 'muted' }, 'This month: ' + dm[it.id]));
     root.appendChild(card);
-    expiryWarnings(it).forEach(function (w) { root.appendChild(h('div', { class: 'note', role: 'alert' }, 'Warning: ' + w)); });
+    expiryWarnings(it).forEach(function (w) { root.appendChild(h('div', { class: 'note', role: 'alert' }, '\u26A0\uFE0E Warning: ' + w)); });
+    var an = annualInfo(it);
+    if (an) root.appendChild(h('div', { class: 'note', role: 'alert' }, '\u26A0\uFE0E Warning: ' + an.text));
     root.appendChild(h('p', { class: 'muted' }, PASS_TEXT[kind]));
 
     if (!failDraft) {
@@ -357,29 +396,65 @@
     return prefix + '-' + pad(max + 1);
   }
 
+  // Where a unit number is already used ("Healing House, Hall"), or '' if free. Checks the list and the waiting queue.
+  function idTaken(id) {
+    var all = S.items.concat(S.queue.filter(function (q) { return q.kind === 'item'; }).map(function (q) { return q.row; }));
+    var hit = all.filter(function (i) { return String(i.id).trim().toUpperCase() === id; })[0];
+    return hit ? [hit.building, hit.location].filter(Boolean).join(', ') : '';
+  }
+
   var addDraft = { kind: EXT };
+  function viewAddPlace() {
+    setHead('Add a place', '#/');
+    var root = h('div'), msg = h('div', { id: 'placemsg', 'aria-live': 'polite' });
+    var nameIn = h('input', { id: 'pname', type: 'text', autocomplete: 'off' });
+    var gSel = h('select', { id: 'pgroup' });
+    GROUPS.slice().sort(byLabel).forEach(function (g) { gSel.appendChild(h('option', { value: g }, g)); });
+    root.appendChild(h('label', { for: 'pname' }, 'Name of the place')); root.appendChild(nameIn);
+    root.appendChild(h('label', { for: 'pgroup' }, 'Group')); root.appendChild(gSel);
+    root.appendChild(msg);
+    root.appendChild(h('button', { class: 'btn primary', type: 'button', style: 'margin-top:14px', onclick: function () {
+      var name = nameIn.value.trim().replace(/\s+/g, ' ');
+      if (!name) { msg.textContent = 'Type the name of the place.'; nameIn.focus(); return; }
+      var clash = placeList().filter(function (p) { return p.name.toLowerCase() === name.toLowerCase(); })[0];
+      if (clash) { msg.textContent = clash.name + ' is already on the list (' + clash.group + ').'; nameIn.focus(); return; }
+      var row = { name: name, group: gSel.value };
+      S.places.push(row); enqueue('place', row);
+      toast('Saved ' + name);
+      location.hash = '#/';
+    } }, 'Save place'));
+    root.appendChild(h('button', { class: 'btn quiet', type: 'button', onclick: function () { location.hash = '#/'; } }, 'Cancel'));
+    main.replaceChildren(root);
+  }
   function viewAdd(preBuilding) {
     setHead('Add a unit', '#/');
-    var names = buildingNames();
     if (preBuilding) addDraft.building = preBuilding;
     var root = h('div'), msg = h('div', { id: 'addmsg', 'aria-live': 'polite' });
     var kind = addDraft.kind;
     var kSel = h('select', { id: 'kind' }, h('option', { value: EXT }, 'Extinguisher'), h('option', { value: AED }, 'AED'));
     kSel.value = kind;
     kSel.addEventListener('change', function () { addDraft.kind = kSel.value; viewAdd(); });
-    var bSel = h('select', { id: 'bld' });
-    names.forEach(function (n) { bSel.appendChild(h('option', { value: n }, n)); });
+    var bSel = h('select', { id: 'bld' }), list = placeList();
+    groupNames(list).forEach(function (g) {
+      var og = h('optgroup', { label: g });
+      list.filter(function (p) { return p.group === g; }).forEach(function (p) { og.appendChild(h('option', { value: p.name }, p.name)); });
+      bSel.appendChild(og);
+    });
     if (addDraft.building) bSel.value = addDraft.building;
+    var idIn = h('input', { id: 'unitid', type: 'text', value: nextId(kind === AED ? 'AED' : 'FE'), autocomplete: 'off', autocapitalize: 'characters' });
     var loc = h('input', { id: 'loc', type: 'text', autocomplete: 'off' });
     root.appendChild(h('label', { for: 'kind' }, 'What is it?')); root.appendChild(kSel);
-    root.appendChild(h('label', { for: 'bld' }, 'Building')); root.appendChild(bSel);
+    root.appendChild(h('label', { for: 'bld' }, 'Place')); root.appendChild(bSel);
+    root.appendChild(h('label', { for: 'unitid' }, 'Unit number (change it to match the number painted on the unit)')); root.appendChild(idIn);
     root.appendChild(h('label', { for: 'loc' }, 'Location (like "Hall by room 12")')); root.appendChild(loc);
-    var typeSel, sizeIn, modelIn, padIn, batIn;
+    var typeSel, sizeIn, modelIn, padIn, batIn, annIn;
     if (kind === EXT) {
       typeSel = h('select', { id: 'typ' }); EXT_TYPES.forEach(function (t) { typeSel.appendChild(h('option', { value: t }, t)); });
       sizeIn = h('input', { id: 'siz', type: 'text', placeholder: '5 lb', autocomplete: 'off' });
       root.appendChild(h('label', { for: 'typ' }, 'Type')); root.appendChild(typeSel);
       root.appendChild(h('label', { for: 'siz' }, 'Size (like 5 lb)')); root.appendChild(sizeIn);
+      annIn = h('input', { id: 'ann', type: 'date' });
+      root.appendChild(h('label', { for: 'ann' }, 'Last annual (from the tag, optional)')); root.appendChild(annIn);
     } else {
       modelIn = h('input', { id: 'mdl', type: 'text', autocomplete: 'off' });
       padIn = h('input', { id: 'pad', type: 'date' });
@@ -390,11 +465,15 @@
     }
     root.appendChild(msg);
     root.appendChild(h('button', { class: 'btn primary', type: 'button', style: 'margin-top:14px', onclick: function () {
-      if (!bSel.value) { msg.textContent = 'Pick a building first. Open Settings and tap Sync now if the list is empty.'; return; }
+      if (!bSel.value) { msg.textContent = 'Pick a place first. Open Settings and tap Sync now if the list is empty.'; return; }
+      var newId = idIn.value.trim().toUpperCase();
+      if (!newId) { msg.textContent = 'Type the unit number.'; idIn.focus(); return; }
+      var used = idTaken(newId);
+      if (used) { msg.textContent = newId + ' is already used (' + used + '). Pick a different number.'; idIn.focus(); return; }
       if (!loc.value.trim()) { msg.textContent = 'Type where it is.'; loc.focus(); return; }
-      var row = { id: nextId(kind === AED ? 'AED' : 'FE'), building: bSel.value, location: loc.value.trim(), kind: kind, added: todayStr(),
+      var row = { id: newId, building: bSel.value, location: loc.value.trim(), kind: kind, added: todayStr(),
         type: kind === AED ? 'AED' : typeSel.value, size: kind === AED ? '' : sizeIn.value.trim(),
-        model: kind === AED ? modelIn.value.trim() : '', padExpires: kind === AED ? padIn.value : '', batteryExpires: kind === AED ? batIn.value : '' };
+        model: kind === AED ? modelIn.value.trim() : '', lastAnnual: kind === AED ? '' : annIn.value, padExpires: kind === AED ? padIn.value : '', batteryExpires: kind === AED ? batIn.value : '' };
       var dup = S.items.filter(function (i) {
         return kindOf(i) === kind && i.building === row.building && i.location.toLowerCase() === row.location.toLowerCase() && i.type === row.type && i.size === row.size;
       })[0];
@@ -427,8 +506,8 @@
     root.appendChild(h('div', { style: 'margin-top:12px' }, status));
     root.appendChild(h('p', null, 'Waiting to send: ' + S.queue.length));
     if (S.problems.length) {
-      root.appendChild(h('div', { class: 'note', role: 'alert' }, 'These could not be added to the Sheet (the ID is already used there with different details). Fix the Sheet, then clear this list.'));
-      S.problems.forEach(function (p) { root.appendChild(h('div', { class: 'card' }, p.kind + ' ' + (p.row.id || p.row.itemId) + ': ' + p.msg)); });
+      root.appendChild(h('div', { class: 'note', role: 'alert' }, 'These could not be added to the Sheet (the number or name is already used there with different details). Fix the Sheet, then clear this list.'));
+      S.problems.forEach(function (p) { root.appendChild(h('div', { class: 'card' }, p.kind + ' ' + (p.row.id || p.row.itemId || p.row.name) + ': ' + p.msg)); });
       root.appendChild(h('button', { class: 'btn', type: 'button', onclick: function () { S.problems = []; save(); renderBadge(); viewSettings(); } }, 'Clear this list'));
     }
     root.appendChild(h('p', { class: 'muted' }, 'Version ' + VERSION));
@@ -443,6 +522,7 @@
       case 'b': viewBuilding(arg); break;
       case 'u': viewUnit(arg); break;
       case 'add': viewAdd(arg); break;
+      case 'place': viewAddPlace(); break;
       case 'settings': viewSettings(); break;
       default: viewHome();
     }
