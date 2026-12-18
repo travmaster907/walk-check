@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Setting up</title>
+<style>body{font:20px system-ui,sans-serif;padding:24px}</style></head>
+<body><p id="m">Setting up...</p>
+<script>
+// One-tap setup: the link carries the sync address, passcode and name after the #, so they never reach the web host.
+(function () {
+  var m = document.getElementById('m');
+  try {
+    var p = new URLSearchParams(location.hash.slice(1));
+    if (!p.get('u') || !p.get('t')) { m.textContent = 'This setup link is missing a piece. Ask for a new one.'; return; }
+    var K = 'smc.v1';
+    var s = {};
+    try { s = JSON.parse(localStorage.getItem(K)) || {}; } catch (e) { s = {}; }
+    s.settings = { url: p.get('u').trim(), token: p.get('t').trim(), name: (p.get('n') || '').trim() };
+    s.lastError = '';
+    localStorage.setItem(K, JSON.stringify(s));
+    history.replaceState(null, '', location.pathname);
+    m.textContent = 'Done. Opening the app...';
+    location.replace('./');
+  } catch (e) { m.textContent = 'Setup did not work: ' + e.message; }
+})();
+</script></body></html>
