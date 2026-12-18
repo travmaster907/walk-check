@@ -94,3 +94,16 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 .toast { position: fixed; left: 12px; right: 12px; bottom: max(16px, env(safe-area-inset-bottom)); z-index: 10; padding: 14px 16px; border-radius: 12px; background: #1f2a37; color: #fff; text-align: center; font-weight: 600; box-shadow: 0 4px 14px rgba(0, 0, 0, .3); }
 :focus-visible { outline: 3px solid #ffbf47; outline-offset: 2px; }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+
+/* search */
+.searchbar { position: relative; margin: 0 0 14px; }
+.searchbar input { padding-right: 56px; }
+.search-clear { position: absolute; top: 4px; right: 4px; width: 44px; height: 44px; border: 0; border-radius: 22px; background: transparent; color: var(--muted); font-size: 1.2rem; font-weight: 700; cursor: pointer; }
+.search-clear:active { background: var(--line); }
+.search-clear[hidden], [hidden] { display: none !important; }
+
+/* floor picker: three big buttons, check mark + word when chosen */
+.lbl { margin: 16px 0 6px; font-weight: 700; }
+.floors { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+.floor-btn { min-height: 56px; border: 2px solid var(--line); border-radius: 12px; background: var(--card); color: var(--ink); font: inherit; font-weight: 600; cursor: pointer; }
+.floor-btn[aria-pressed="true"] { border-color: var(--accent); background: var(--accent); color: var(--accent-ink); font-weight: 800; }

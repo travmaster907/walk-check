@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '1.3.0';
+  var VERSION = '1.3.1';
   var KEY = 'smc.v1';
   var EXT = 'Extinguisher', AED = 'AED';
   var WARN_DAYS = 60;
@@ -198,7 +198,7 @@
       var ids = {};
       var items = (j.items || []).map(function (i) { ids[i.id] = true; return i; });
       S.queue.forEach(function (q) { if (q.kind === 'item' && !ids[q.row.id]) items.push(q.row); });
-      S.queue.forEach(function (q) { if (q.kind === 'move') items.forEach(function (i) { if (i.id === q.row.itemId) { i.building = q.row.toPlace; i.location = q.row.toLocation; } }); });
+      S.queue.forEach(function (q) { if (q.kind === 'move') items.forEach(function (i) { if (i.id === q.row.itemId) { i.building = q.row.toPlace; i.location = q.row.toLocation; i.floor = q.row.toFloor || ''; } }); });
       S.items = items;
       var places = (j.places && j.places.length) ? j.places.slice() : (j.buildings || []).map(function (n) { return { name: n, group: 'Buildings' }; });
       var have = {}; places.forEach(function (p) { have[p.name.toLowerCase()] = true; });
@@ -259,11 +259,49 @@
   function isStorage(name) { return groupOf(name) === 'Storage'; }
   function itemsIn(b) { return S.items.filter(function (i) { return i.building === b; }); }
 
+  // Search: one query shared by the home and place screens, cleared on every navigation. Every word must match somewhere on the unit.
+  var searchQ = '';
+  function matchUnit(it, q) {
+    var hay = [it.id, it.location, it.type, it.size, it.model, it.building, it.floor ? 'floor ' + it.floor : ''].join(' ').toLowerCase();
+    return q.toLowerCase().split(/\s+/).filter(Boolean).every(function (w) { return hay.indexOf(w) >= 0; });
+  }
+  function searchBox(label, onChange) {
+    var inp = h('input', { id: 'search', type: 'text', inputmode: 'search', autocomplete: 'off', autocapitalize: 'off', 'aria-label': label, placeholder: label, value: searchQ });
+    var clr = h('button', { id: 'search-clear', class: 'search-clear', type: 'button', 'aria-label': 'Clear search', onclick: function () { inp.value = ''; searchQ = ''; sync(); onChange(); inp.focus(); } }, '\u2715');
+    function sync() { clr.hidden = !inp.value; }
+    inp.addEventListener('input', function () { searchQ = inp.value.trim(); sync(); onChange(); });
+    sync();
+    return h('div', { class: 'searchbar', role: 'search' }, inp, clr);
+  }
+  function unitRow(it, dm, stor, showPlace) {
+    var r = dm[it.id], warns = unitWarnings(it);
+    var sub = [showPlace ? it.building : '', it.floor ? 'Floor ' + it.floor : '', it.location, kindOf(it) === AED ? (it.model || 'AED') : [it.type, it.size].filter(Boolean).join(' ')].filter(Boolean).join(' - ');
+    var ucol = h('span', { class: 'ucol' }, h('strong', { class: 'uid' }, it.id), sub ? h('span', { class: 'usub' }, sub) : null);
+    warns.forEach(function (w) { ucol.appendChild(h('small', { class: 'uwarn' + (w.over ? ' over' : '') }, '\u26A0\uFE0E ' + w.text)); });
+    return h('button', { class: 'btn', type: 'button', onclick: function () { location.hash = '#/u/' + encodeURIComponent(it.id); } },
+      ucol,
+      (stor && !r) ? null : h('span', { class: 'status ' + (r === 'PASS' ? 'pass' : r === 'FAIL' ? 'fail' : '') }, r === 'PASS' ? 'PASS' : r === 'FAIL' ? 'FAIL' : 'not done'));
+  }
+  function noMatch() { return h('div', { class: 'empty', role: 'status' }, h('strong', null, 'No units match'), h('span', null, 'Try fewer letters, or clear the search.')); }
+
   function viewHome() {
     setHead('Pick a place', null);
     var dm = doneMap(), root = h('div');
     if (!connected()) root.appendChild(h('div', { class: 'note' }, 'Sync is not set up yet. You can still check and add units; they wait on this phone. Set it up in Settings.'));
     var list = placeList();
+    var body = h('div'), results = h('div', { 'aria-live': 'polite' });
+    function fill() {
+      var q = searchQ;
+      body.hidden = !!q; results.replaceChildren();
+      if (!q) return;
+      var hits = S.items.filter(function (i) { return matchUnit(i, q); }).sort(function (a, c) { return byLabel(a.building, c.building) || byLabel(a.id, c.id); });
+      if (!hits.length) results.appendChild(noMatch());
+      else { results.appendChild(h('div', { class: 'count big-count' }, hits.length + (hits.length === 1 ? ' unit' : ' units') + ' found')); hits.forEach(function (i) { results.appendChild(unitRow(i, dm, isStorage(i.building), true)); }); }
+    }
+    root.appendChild(searchBox('Search units (number, location, type)', fill));
+    root.appendChild(results);
+    root.appendChild(body);
+    var top = root; root = body; // the rest of the screen hides while a search is showing
     if (!list.length) root.appendChild(h('div', { class: 'empty' }, h('strong', null, 'No places yet'), h('span', null, 'Open Settings, then tap Sync now to load your places from the Sheet.')));
     groupNames(list).forEach(function (g) {
       root.appendChild(h('h2', { class: 'gh' }, g));
@@ -286,7 +324,8 @@
     root.appendChild(h('button', { class: 'btn primary', type: 'button', onclick: function () { location.hash = '#/add'; } }, 'Add extinguisher or AED'));
     root.appendChild(h('button', { class: 'btn', type: 'button', style: 'justify-content:center', onclick: function () { location.hash = '#/place'; } }, 'Add a place'));
     root.appendChild(h('button', { class: 'btn quiet', type: 'button', onclick: function () { location.hash = '#/settings'; } }, 'Settings'));
-    main.replaceChildren(root);
+    fill();
+    main.replaceChildren(top);
   }
 
   function viewBuilding(b) {
@@ -301,15 +340,23 @@
       root.appendChild(h('div', { class: 'bar', 'aria-hidden': 'true' }, h('span', { style: 'width:' + (its.length ? Math.round(100 * done / its.length) : 0) + '%' })));
     }
     if (!its.length) root.appendChild(h('div', { class: 'empty' }, h('strong', null, 'Nothing here yet'), h('span', null, stor ? 'Move a unit here from its own screen, or tap Add at the bottom.' : 'Tap Add at the bottom to enter the first extinguisher or AED.')));
-    its.forEach(function (it) {
-      var r = dm[it.id], warns = unitWarnings(it);
-      var sub = [it.location, kindOf(it) === AED ? (it.model || 'AED') : [it.type, it.size].filter(Boolean).join(' ')].filter(Boolean).join(' - ');
-      var ucol = h('span', { class: 'ucol' }, h('strong', { class: 'uid' }, it.id), sub ? h('span', { class: 'usub' }, sub) : null);
-      warns.forEach(function (w) { ucol.appendChild(h('small', { class: 'uwarn' + (w.over ? ' over' : '') }, '\u26A0\uFE0E ' + w.text)); });
-      root.appendChild(h('button', { class: 'btn', type: 'button', onclick: function () { location.hash = '#/u/' + encodeURIComponent(it.id); } },
-        ucol,
-        (stor && !r) ? null : h('span', { class: 'status ' + (r === 'PASS' ? 'pass' : r === 'FAIL' ? 'fail' : '') }, r === 'PASS' ? 'PASS' : r === 'FAIL' ? 'FAIL' : 'not done')));
-    });
+    var list = h('div', { 'aria-live': 'polite' });
+    function fill() {
+      list.replaceChildren();
+      var shown = searchQ ? its.filter(function (i) { return matchUnit(i, searchQ); }) : its;
+      if (its.length && !shown.length) list.appendChild(noMatch());
+      // Floor first (no floor last), then unit number. Headings only when some unit has a floor.
+      shown = shown.slice().sort(function (a, c) { return (a.floor ? a.floor : '\uffff').localeCompare(c.floor ? c.floor : '\uffff') || byLabel(a.id, c.id); });
+      var anyFloor = shown.some(function (i) { return i.floor; }), last = null;
+      shown.forEach(function (it) {
+        var key = it.floor || '';
+        if (anyFloor && key !== last) { list.appendChild(h('h2', { class: 'gh' }, key ? 'Floor ' + key : 'No floor set')); last = key; }
+        list.appendChild(unitRow(it, dm, stor, false));
+      });
+    }
+    if (its.length) root.appendChild(searchBox('Search this place', fill));
+    root.appendChild(list);
+    fill();
     root.appendChild(h('button', { class: 'btn primary', type: 'button', onclick: function () { location.hash = '#/add/' + encodeURIComponent(b); } }, 'Add to ' + b));
     main.replaceChildren(root);
   }
@@ -339,6 +386,7 @@
       : [[it.type, it.size].filter(Boolean).join(' '), it.lastAnnual && ('Last annual: ' + it.lastAnnual)];
     var card = h('div', { class: 'card' }, h('h2', null, it.location || '(no location)'), h('div', { class: 'muted' }, it.building));
     detail.filter(Boolean).forEach(function (d) { card.appendChild(h('div', null, d)); });
+    if (it.floor) card.insertBefore(h('div', null, 'Floor ' + it.floor), card.children[2] || null);
     if (dm[it.id]) card.appendChild(h('div', { class: 'muted' }, 'This month: ' + dm[it.id]));
     root.appendChild(card);
     expiryWarnings(it).forEach(function (w) { root.appendChild(h('div', { class: 'note', role: 'alert' }, '\u26A0\uFE0E Warning: ' + w)); });
@@ -406,6 +454,20 @@
     main.replaceChildren(root);
   }
 
+  // Floor: three big buttons (1, 2, 3), optional. Tap the chosen one again to clear it. The word "Floor" and a check mark show the choice, not color alone.
+  var FLOORS = ['1', '2', '3'];
+  function floorPicker(selected) {
+    var cur = selected || '', btns = [];
+    var wrap = h('div', { class: 'floors', role: 'group', 'aria-label': 'Floor (optional)' });
+    function paint() { btns.forEach(function (b) { var on = b.dataset.f === cur; b.setAttribute('aria-pressed', on ? 'true' : 'false'); b.textContent = (on ? '\u2713 ' : '') + 'Floor ' + b.dataset.f; }); }
+    FLOORS.forEach(function (f) {
+      var b = h('button', { class: 'floor-btn', type: 'button', 'data-f': f, onclick: function () { cur = (cur === f) ? '' : f; paint(); } });
+      btns.push(b); wrap.appendChild(b);
+    });
+    paint();
+    return { el: h('div', null, h('div', { class: 'lbl' }, 'Floor (optional, tap again to clear)'), wrap), get: function () { return cur; } };
+  }
+
   function placePicker(id, selected) {
     var sel = h('select', { id: id }), list = placeList();
     groupNames(list).forEach(function (g) {
@@ -422,19 +484,20 @@
     if (!it) { location.hash = '#/'; return; }
     setHead('Move ' + it.id, '#/u/' + encodeURIComponent(it.id));
     var root = h('div'), msg = h('div', { id: 'movemsg', 'aria-live': 'polite' });
-    root.appendChild(h('div', { class: 'card' }, h('h2', null, 'Now: ' + (it.location || '(no location)')), h('div', { class: 'muted' }, it.building)));
+    root.appendChild(h('div', { class: 'card' }, h('h2', null, 'Now: ' + (it.location || '(no location)')), h('div', { class: 'muted' }, [it.building, it.floor ? 'Floor ' + it.floor : ''].filter(Boolean).join(' - '))));
     var sel = placePicker('mplace', it.building), loc = h('input', { id: 'mloc', type: 'text', autocomplete: 'off' });
     root.appendChild(h('label', { for: 'mplace' }, 'Move to (place)')); root.appendChild(sel);
+    var fl = floorPicker(it.floor); root.appendChild(fl.el);
     root.appendChild(h('label', { for: 'mloc' }, 'New location (like "Shelf 2" or "Hall by room 12")')); root.appendChild(loc);
     root.appendChild(msg);
     root.appendChild(h('button', { class: 'btn primary', type: 'button', style: 'margin-top:14px', onclick: function () {
       var to = sel.value, where = loc.value.trim().replace(/\s+/g, ' ');
       if (!to) { msg.textContent = 'Pick a place first.'; return; }
       if (!where) { msg.textContent = 'Type where it will be.'; loc.focus(); return; }
-      if (to === it.building && where.toLowerCase() === (it.location || '').toLowerCase()) { msg.textContent = 'It is already there.'; return; }
+      if (to === it.building && where.toLowerCase() === (it.location || '').toLowerCase() && fl.get() === (it.floor || '')) { msg.textContent = 'It is already there.'; return; }
       var now = new Date();
-      enqueue('move', { date: todayStr(now), time: timeStr(now), itemId: it.id, toPlace: to, toLocation: where, movedBy: S.settings.name || '' });
-      it.building = to; it.location = where;
+      enqueue('move', { date: todayStr(now), time: timeStr(now), itemId: it.id, toPlace: to, toLocation: where, toFloor: fl.get(), movedBy: S.settings.name || '' });
+      it.building = to; it.location = where; it.floor = fl.get();
       toast(it.id + ' moved to ' + to);
       location.hash = '#/b/' + encodeURIComponent(to);
     } }, 'Save move'));
@@ -494,6 +557,7 @@
     var loc = h('input', { id: 'loc', type: 'text', autocomplete: 'off' });
     root.appendChild(h('label', { for: 'kind' }, 'What is it?')); root.appendChild(kSel);
     root.appendChild(h('label', { for: 'bld' }, 'Place')); root.appendChild(bSel);
+    var fl = floorPicker(addDraft.floor); root.appendChild(fl.el);
     root.appendChild(h('label', { for: 'unitid' }, 'Unit number (change it to match the number painted on the unit)')); root.appendChild(idIn);
     root.appendChild(h('label', { for: 'loc' }, 'Location (like "Hall by room 12")')); root.appendChild(loc);
     var typeSel, sizeIn, modelIn, padIn, batIn, annIn;
@@ -520,15 +584,11 @@
       var used = idTaken(newId);
       if (used) { msg.textContent = newId + ' is already used (' + used + '). Pick a different number.'; idIn.focus(); return; }
       if (!loc.value.trim()) { msg.textContent = 'Type where it is.'; loc.focus(); return; }
-      var row = { id: newId, building: bSel.value, location: loc.value.trim(), kind: kind, added: todayStr(),
+      var row = { id: newId, building: bSel.value, floor: fl.get(), location: loc.value.trim(), kind: kind, added: todayStr(),
         type: kind === AED ? 'AED' : typeSel.value, size: kind === AED ? '' : sizeIn.value.trim(),
         model: kind === AED ? modelIn.value.trim() : '', lastAnnual: kind === AED ? '' : annIn.value, padExpires: kind === AED ? padIn.value : '', batteryExpires: kind === AED ? batIn.value : '' };
-      var dup = S.items.filter(function (i) {
-        return kindOf(i) === kind && i.building === row.building && i.location.toLowerCase() === row.location.toLowerCase() && i.type === row.type && i.size === row.size;
-      })[0];
-      if (dup && !confirm(dup.id + ' is already at ' + row.location + ' with the same type. Add another one anyway?')) return;
       S.items.push(row); enqueue('item', row);
-      addDraft.building = row.building;
+      addDraft.building = row.building; addDraft.floor = row.floor;
       toast('Saved ' + row.id + '. Add the next one.');
       viewAdd();
     } }, 'Save'));
@@ -581,11 +641,12 @@
   // After a background sync, redraw only list screens so a half-typed note or form is never wiped.
   function softRender() {
     var hash = location.hash || '#/';
-    if (hash === '#/' || hash.indexOf('#/b/') === 0) render(); else renderBadge();
+    var typing = document.activeElement && document.activeElement.id === 'search';
+    if (!typing && (hash === '#/' || hash.indexOf('#/b/') === 0)) render(); else renderBadge();
   }
 
   // Re-render on navigation only; flush/pull call render() themselves when data changes.
-  window.addEventListener('hashchange', function () { render(); main.focus(); window.scrollTo(0, 0); });
+  window.addEventListener('hashchange', function () { searchQ = ''; render(); main.focus(); window.scrollTo(0, 0); });
   window.addEventListener('online', syncAll);
   document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'visible') syncAll(); });
   setInterval(function () { if (S.queue.length) flush(); }, 30000);
