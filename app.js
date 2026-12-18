@@ -2,11 +2,11 @@
 (function () {
   'use strict';
 
-  var VERSION = '1.2.0';
+  var VERSION = '1.3.0';
   var KEY = 'smc.v1';
   var EXT = 'Extinguisher', AED = 'AED';
   var WARN_DAYS = 60;
-  var GROUPS = ['Buildings', 'Fleet'];
+  var GROUPS = ['Buildings', 'Fleet', 'Storage'];
 
   var CHIPS = {};
   CHIPS[EXT] = ['low pressure', 'pin/seal missing', 'damaged', 'blocked', 'missing', 'wrong spot', 'other'];
@@ -198,6 +198,7 @@
       var ids = {};
       var items = (j.items || []).map(function (i) { ids[i.id] = true; return i; });
       S.queue.forEach(function (q) { if (q.kind === 'item' && !ids[q.row.id]) items.push(q.row); });
+      S.queue.forEach(function (q) { if (q.kind === 'move') items.forEach(function (i) { if (i.id === q.row.itemId) { i.building = q.row.toPlace; i.location = q.row.toLocation; } }); });
       S.items = items;
       var places = (j.places && j.places.length) ? j.places.slice() : (j.buildings || []).map(function (n) { return { name: n, group: 'Buildings' }; });
       var have = {}; places.forEach(function (p) { have[p.name.toLowerCase()] = true; });
@@ -250,6 +251,12 @@
     list.forEach(function (p) { set[p.group] = true; });
     return GROUPS.filter(function (g) { return set[g]; }).concat(Object.keys(set).filter(function (g) { return GROUPS.indexOf(g) < 0; }).sort(byLabel));
   }
+  function groupOf(name) {
+    var p = placeList().filter(function (x) { return x.name === name; })[0];
+    return p ? p.group : 'Buildings';
+  }
+  // Storage holds spares: they are not part of the monthly walk, so no done count or progress bar.
+  function isStorage(name) { return groupOf(name) === 'Storage'; }
   function itemsIn(b) { return S.items.filter(function (i) { return i.building === b; }); }
 
   function viewHome() {
@@ -261,7 +268,14 @@
     groupNames(list).forEach(function (g) {
       root.appendChild(h('h2', { class: 'gh' }, g));
       list.filter(function (p) { return p.group === g; }).forEach(function (p) {
-        var b = p.name, its = itemsIn(b), done = its.filter(function (i) { return dm[i.id]; }).length;
+        var b = p.name, its = itemsIn(b);
+        if (p.group === 'Storage') {
+          root.appendChild(h('button', { class: 'bcard', type: 'button', onclick: function () { location.hash = '#/b/' + encodeURIComponent(b); } },
+            h('span', { class: 'brow' }, h('span', { class: 'bname' }, b), h('span', { class: 'chev', 'aria-hidden': 'true' }, '\u203A')),
+            h('span', { class: 'count' }, its.length + (its.length === 1 ? ' unit' : ' units') + ' stored')));
+          return;
+        }
+        var done = its.filter(function (i) { return dm[i.id]; }).length;
         var pct = its.length ? Math.round(100 * done / its.length) : 0, all = its.length && done === its.length;
         root.appendChild(h('button', { class: 'bcard', type: 'button', onclick: function () { location.hash = '#/b/' + encodeURIComponent(b); } },
           h('span', { class: 'brow' }, h('span', { class: 'bname' }, b), all ? h('span', { class: 'tag ok' }, '\u2713 All done') : null, h('span', { class: 'chev', 'aria-hidden': 'true' }, '\u203A')),
@@ -280,9 +294,13 @@
     var dm = doneMap(), its = itemsIn(b).sort(function (a, c) { return byLabel(a.id, c.id); });
     var done = its.filter(function (i) { return dm[i.id]; }).length;
     var root = h('div');
-    root.appendChild(h('div', { class: 'count big-count', 'aria-live': 'polite' }, done + ' of ' + its.length + ' done'));
-    root.appendChild(h('div', { class: 'bar', 'aria-hidden': 'true' }, h('span', { style: 'width:' + (its.length ? Math.round(100 * done / its.length) : 0) + '%' })));
-    if (!its.length) root.appendChild(h('div', { class: 'empty' }, h('strong', null, 'Nothing here yet'), h('span', null, 'Tap Add at the bottom to enter the first extinguisher or AED.')));
+    var stor = isStorage(b);
+    if (stor) root.appendChild(h('div', { class: 'count big-count' }, its.length + (its.length === 1 ? ' unit' : ' units') + ' stored. Checking these is optional.'));
+    else {
+      root.appendChild(h('div', { class: 'count big-count', 'aria-live': 'polite' }, done + ' of ' + its.length + ' done'));
+      root.appendChild(h('div', { class: 'bar', 'aria-hidden': 'true' }, h('span', { style: 'width:' + (its.length ? Math.round(100 * done / its.length) : 0) + '%' })));
+    }
+    if (!its.length) root.appendChild(h('div', { class: 'empty' }, h('strong', null, 'Nothing here yet'), h('span', null, stor ? 'Move a unit here from its own screen, or tap Add at the bottom.' : 'Tap Add at the bottom to enter the first extinguisher or AED.')));
     its.forEach(function (it) {
       var r = dm[it.id], warns = unitWarnings(it);
       var sub = [it.location, kindOf(it) === AED ? (it.model || 'AED') : [it.type, it.size].filter(Boolean).join(' ')].filter(Boolean).join(' - ');
@@ -290,7 +308,7 @@
       warns.forEach(function (w) { ucol.appendChild(h('small', { class: 'uwarn' + (w.over ? ' over' : '') }, '\u26A0\uFE0E ' + w.text)); });
       root.appendChild(h('button', { class: 'btn', type: 'button', onclick: function () { location.hash = '#/u/' + encodeURIComponent(it.id); } },
         ucol,
-        h('span', { class: 'status ' + (r === 'PASS' ? 'pass' : r === 'FAIL' ? 'fail' : '') }, r === 'PASS' ? 'PASS' : r === 'FAIL' ? 'FAIL' : 'not done')));
+        (stor && !r) ? null : h('span', { class: 'status ' + (r === 'PASS' ? 'pass' : r === 'FAIL' ? 'fail' : '') }, r === 'PASS' ? 'PASS' : r === 'FAIL' ? 'FAIL' : 'not done')));
     });
     root.appendChild(h('button', { class: 'btn primary', type: 'button', onclick: function () { location.hash = '#/add/' + encodeURIComponent(b); } }, 'Add to ' + b));
     main.replaceChildren(root);
@@ -341,6 +359,7 @@
         h('button', { class: 'big fail', type: 'button', onclick: function () {
           failDraft = { id: id, chips: [], photoName: '', photoBlob: null, note: noteIn.value.trim() }; viewUnit(id);
         } }, '✕ FAIL')));
+      root.appendChild(h('button', { class: 'btn', type: 'button', style: 'justify-content:center;margin-top:14px', onclick: function () { location.hash = '#/move/' + encodeURIComponent(id); } }, 'Move'));
     } else {
       root.appendChild(h('h2', null, 'Why did it fail?'));
       var chips = h('div', { class: 'chips', role: 'group', 'aria-label': 'Fail reasons' });
@@ -384,6 +403,42 @@
       } }, 'Save FAIL'));
       root.appendChild(h('button', { class: 'btn quiet', type: 'button', onclick: function () { failDraft = null; viewUnit(id); } }, 'Cancel'));
     }
+    main.replaceChildren(root);
+  }
+
+  function placePicker(id, selected) {
+    var sel = h('select', { id: id }), list = placeList();
+    groupNames(list).forEach(function (g) {
+      var og = h('optgroup', { label: g });
+      list.filter(function (p) { return p.group === g; }).forEach(function (p) { og.appendChild(h('option', { value: p.name }, p.name)); });
+      sel.appendChild(og);
+    });
+    if (selected) sel.value = selected;
+    return sel;
+  }
+
+  function viewMove(id) {
+    var it = findItem(id);
+    if (!it) { location.hash = '#/'; return; }
+    setHead('Move ' + it.id, '#/u/' + encodeURIComponent(it.id));
+    var root = h('div'), msg = h('div', { id: 'movemsg', 'aria-live': 'polite' });
+    root.appendChild(h('div', { class: 'card' }, h('h2', null, 'Now: ' + (it.location || '(no location)')), h('div', { class: 'muted' }, it.building)));
+    var sel = placePicker('mplace', it.building), loc = h('input', { id: 'mloc', type: 'text', autocomplete: 'off' });
+    root.appendChild(h('label', { for: 'mplace' }, 'Move to (place)')); root.appendChild(sel);
+    root.appendChild(h('label', { for: 'mloc' }, 'New location (like "Shelf 2" or "Hall by room 12")')); root.appendChild(loc);
+    root.appendChild(msg);
+    root.appendChild(h('button', { class: 'btn primary', type: 'button', style: 'margin-top:14px', onclick: function () {
+      var to = sel.value, where = loc.value.trim().replace(/\s+/g, ' ');
+      if (!to) { msg.textContent = 'Pick a place first.'; return; }
+      if (!where) { msg.textContent = 'Type where it will be.'; loc.focus(); return; }
+      if (to === it.building && where.toLowerCase() === (it.location || '').toLowerCase()) { msg.textContent = 'It is already there.'; return; }
+      var now = new Date();
+      enqueue('move', { date: todayStr(now), time: timeStr(now), itemId: it.id, toPlace: to, toLocation: where, movedBy: S.settings.name || '' });
+      it.building = to; it.location = where;
+      toast(it.id + ' moved to ' + to);
+      location.hash = '#/b/' + encodeURIComponent(to);
+    } }, 'Save move'));
+    root.appendChild(h('button', { class: 'btn quiet', type: 'button', onclick: function () { location.hash = '#/u/' + encodeURIComponent(it.id); } }, 'Cancel'));
     main.replaceChildren(root);
   }
 
@@ -434,13 +489,7 @@
     var kSel = h('select', { id: 'kind' }, h('option', { value: EXT }, 'Extinguisher'), h('option', { value: AED }, 'AED'));
     kSel.value = kind;
     kSel.addEventListener('change', function () { addDraft.kind = kSel.value; viewAdd(); });
-    var bSel = h('select', { id: 'bld' }), list = placeList();
-    groupNames(list).forEach(function (g) {
-      var og = h('optgroup', { label: g });
-      list.filter(function (p) { return p.group === g; }).forEach(function (p) { og.appendChild(h('option', { value: p.name }, p.name)); });
-      bSel.appendChild(og);
-    });
-    if (addDraft.building) bSel.value = addDraft.building;
+    var bSel = placePicker('bld', addDraft.building);
     var idIn = h('input', { id: 'unitid', type: 'text', value: nextId(kind === AED ? 'AED' : 'FE'), autocomplete: 'off', autocapitalize: 'characters' });
     var loc = h('input', { id: 'loc', type: 'text', autocomplete: 'off' });
     root.appendChild(h('label', { for: 'kind' }, 'What is it?')); root.appendChild(kSel);
@@ -523,6 +572,7 @@
       case 'u': viewUnit(arg); break;
       case 'add': viewAdd(arg); break;
       case 'place': viewAddPlace(); break;
+      case 'move': viewMove(arg); break;
       case 'settings': viewSettings(); break;
       default: viewHome();
     }
