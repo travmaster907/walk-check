@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '1.3.1';
+  var VERSION = '1.3.2';
   var KEY = 'smc.v1';
   var EXT = 'Extinguisher', AED = 'AED';
   var WARN_DAYS = 60;
@@ -10,11 +10,11 @@
 
   var CHIPS = {};
   CHIPS[EXT] = ['low pressure', 'pin/seal missing', 'damaged', 'blocked', 'missing', 'wrong spot', 'other'];
-  CHIPS[AED] = ['not showing ready', 'pads expired', 'battery expired/low', 'pads missing', 'cabinet alarm not working', 'damaged', 'missing', 'blocked', 'other'];
+  CHIPS[AED] = ['not showing ready', 'pads expired', 'pediatric pads expired', 'battery expired/low', 'pads missing', 'cabinet alarm not working', 'damaged', 'missing', 'blocked', 'other'];
 
   var PASS_TEXT = {};
   PASS_TEXT[EXT] = 'PASS means: in its place, easy to reach, pin and seal intact, gauge in the green, no damage or corrosion, tag present.';
-  PASS_TEXT[AED] = 'PASS means: status light or screen shows ready, pads sealed and in date, battery in date, cabinet and alarm OK, rescue kit present.';
+  PASS_TEXT[AED] = 'PASS means: status light or screen shows ready, pads sealed and in date (pediatric pads in date, if kept), battery in date, cabinet and alarm OK, rescue kit present.';
 
   var EXT_TYPES = ['ABC', 'CO2', 'Class K', 'Halotron', 'Water', 'Other'];
 
@@ -67,15 +67,20 @@
     var n = new Date(); n = new Date(n.getFullYear(), n.getMonth(), n.getDate()).getTime();
     return Math.round((t - n) / 86400000);
   }
+  function isPack(it) { return !!it.padExpires && it.padExpires === it.batteryExpires; }
   // Returns warning strings for an AED's pads/battery, or [] if fine.
   function expiryWarnings(it) {
     var out = [];
     if (kindOf(it) !== AED) return out;
-    [['Pads', it.padExpires], ['Battery', it.batteryExpires]].forEach(function (p) {
+    // One cartridge (pad and battery dates match) reads as a single "Pack".
+    var pack = isPack(it);
+    var dates = pack ? [['Pack', it.padExpires, 'expires']] : [['Pads', it.padExpires, 'expire'], ['Battery', it.batteryExpires, 'expire']];
+    dates.push(['Pediatric pads', it.pedPadsExpires, 'expire']);
+    dates.forEach(function (p) {
       var d = daysUntil(p[1]);
       if (d === null) return;
       if (d < 0) out.push(p[0] + ' expired ' + p[1] + ' (' + (-d) + ' days ago)');
-      else if (d <= WARN_DAYS) out.push(p[0] + ' expire ' + (d === 0 ? 'today' : 'in ' + d + ' days') + ' (' + p[1] + ')');
+      else if (d <= WARN_DAYS) out.push(p[0] + ' ' + p[2] + ' ' + (d === 0 ? 'today' : 'in ' + d + ' days') + ' (' + p[1] + ')');
     });
     return out;
   }
@@ -382,7 +387,7 @@
     if (!failDraft || failDraft.id !== id) failDraft = null;
     var root = h('div'), dm = doneMap();
     var detail = kind === AED
-      ? [it.model && ('Model: ' + it.model), it.padExpires && ('Pads expire: ' + it.padExpires), it.batteryExpires && ('Battery expires: ' + it.batteryExpires)]
+      ? [it.model && ('Model: ' + it.model)].concat(isPack(it) ? ['Pack expires ' + it.padExpires] : [it.padExpires && ('Pads expire: ' + it.padExpires), it.batteryExpires && ('Battery expires: ' + it.batteryExpires)], [it.pedPadsExpires && ('Pediatric pads expire: ' + it.pedPadsExpires)])
       : [[it.type, it.size].filter(Boolean).join(' '), it.lastAnnual && ('Last annual: ' + it.lastAnnual)];
     var card = h('div', { class: 'card' }, h('h2', null, it.location || '(no location)'), h('div', { class: 'muted' }, it.building));
     detail.filter(Boolean).forEach(function (d) { card.appendChild(h('div', null, d)); });
@@ -521,7 +526,20 @@
     return hit ? [hit.building, hit.location].filter(Boolean).join(', ') : '';
   }
 
-  var addDraft = { kind: EXT };
+  // On/off button with a check mark and words (not color alone). Used for the AED pack and pediatric pad choices.
+  function toggleBtn(text, on, onChange) {
+    var b = h('button', { class: 'floor-btn toggle-btn', type: 'button', 'aria-pressed': on ? 'true' : 'false' });
+    function paint() { b.textContent = (on ? '\u2713 ' : '') + text + (on ? ': yes' : ': no'); b.setAttribute('aria-pressed', on ? 'true' : 'false'); }
+    b.addEventListener('click', function () { on = !on; paint(); onChange(on); });
+    paint();
+    return b;
+  }
+  function dateField(id, label) {
+    var inp = h('input', { id: id, type: 'date' });
+    return { input: inp, el: h('div', null, h('label', { for: id }, label), inp) };
+  }
+
+  var addDraft = { kind: EXT, pack: true, ped: false };
   function viewAddPlace() {
     setHead('Add a place', '#/');
     var root = h('div'), msg = h('div', { id: 'placemsg', 'aria-live': 'polite' });
@@ -560,7 +578,7 @@
     var fl = floorPicker(addDraft.floor); root.appendChild(fl.el);
     root.appendChild(h('label', { for: 'unitid' }, 'Unit number (change it to match the number painted on the unit)')); root.appendChild(idIn);
     root.appendChild(h('label', { for: 'loc' }, 'Location (like "Hall by room 12")')); root.appendChild(loc);
-    var typeSel, sizeIn, modelIn, padIn, batIn, annIn;
+    var typeSel, sizeIn, modelIn, padIn, batIn, annIn, packIn, pedIn;
     if (kind === EXT) {
       typeSel = h('select', { id: 'typ' }); EXT_TYPES.forEach(function (t) { typeSel.appendChild(h('option', { value: t }, t)); });
       sizeIn = h('input', { id: 'siz', type: 'text', placeholder: '5 lb', autocomplete: 'off' });
@@ -570,11 +588,15 @@
       root.appendChild(h('label', { for: 'ann' }, 'Last annual (from the tag, optional)')); root.appendChild(annIn);
     } else {
       modelIn = h('input', { id: 'mdl', type: 'text', autocomplete: 'off' });
-      padIn = h('input', { id: 'pad', type: 'date' });
-      batIn = h('input', { id: 'bat', type: 'date' });
       root.appendChild(h('label', { for: 'mdl' }, 'Model')); root.appendChild(modelIn);
-      root.appendChild(h('label', { for: 'pad' }, 'Pad expiration date')); root.appendChild(padIn);
-      root.appendChild(h('label', { for: 'bat' }, 'Battery expiration date')); root.appendChild(batIn);
+      var packF = dateField('pack', 'Pad/battery pack expires'), padF = dateField('pad', 'Pad expiration date'), batF = dateField('bat', 'Battery expiration date'), pedF = dateField('ped', 'Pediatric pads expire');
+      padIn = padF.input; batIn = batF.input; packIn = packF.input; pedIn = pedF.input;
+      function showDates() { packF.el.hidden = !addDraft.pack; padF.el.hidden = batF.el.hidden = addDraft.pack; pedF.el.hidden = !addDraft.ped; }
+      root.appendChild(h('div', { style: 'margin-top:16px' }, toggleBtn('Pads and battery are one pack', addDraft.pack, function (v) { addDraft.pack = v; showDates(); })));
+      root.appendChild(packF.el); root.appendChild(padF.el); root.appendChild(batF.el);
+      root.appendChild(h('div', { style: 'margin-top:16px' }, toggleBtn('Has pediatric pads', addDraft.ped, function (v) { addDraft.ped = v; showDates(); })));
+      root.appendChild(pedF.el);
+      showDates();
     }
     root.appendChild(msg);
     root.appendChild(h('button', { class: 'btn primary', type: 'button', style: 'margin-top:14px', onclick: function () {
@@ -586,7 +608,8 @@
       if (!loc.value.trim()) { msg.textContent = 'Type where it is.'; loc.focus(); return; }
       var row = { id: newId, building: bSel.value, floor: fl.get(), location: loc.value.trim(), kind: kind, added: todayStr(),
         type: kind === AED ? 'AED' : typeSel.value, size: kind === AED ? '' : sizeIn.value.trim(),
-        model: kind === AED ? modelIn.value.trim() : '', lastAnnual: kind === AED ? '' : annIn.value, padExpires: kind === AED ? padIn.value : '', batteryExpires: kind === AED ? batIn.value : '' };
+        model: kind === AED ? modelIn.value.trim() : '', lastAnnual: kind === AED ? '' : annIn.value, padExpires: kind === AED ? (addDraft.pack ? packIn.value : padIn.value) : '', batteryExpires: kind === AED ? (addDraft.pack ? packIn.value : batIn.value) : '',
+        pedPadsExpires: kind === AED && addDraft.ped ? pedIn.value : '' };
       S.items.push(row); enqueue('item', row);
       addDraft.building = row.building; addDraft.floor = row.floor;
       toast('Saved ' + row.id + '. Add the next one.');
