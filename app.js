@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '1.3.2';
+  var VERSION = '1.4.0';
   var KEY = 'smc.v1';
   var EXT = 'Extinguisher', AED = 'AED';
   var WARN_DAYS = 60;
@@ -20,7 +20,7 @@
 
   // ---------- state ----------
   function defaults() {
-    return { items: [], buildings: [], places: [], checks: [], queue: [], problems: [], settings: { url: '', token: '', name: '' }, lastSync: null, lastError: '' };
+    return { items: [], buildings: [], places: [], checks: [], queue: [], problems: [], settings: { url: '', token: '', name: '' }, lastSync: null, lastError: '', ui: { open: {}, last: '' } };
   }
   function load() {
     try {
@@ -40,6 +40,14 @@
   function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
   function kindOf(it) { return it.kind === AED ? AED : EXT; }
   function byLabel(a, b) { return a.localeCompare(b, undefined, { sensitivity: 'base' }); }
+  // Numbers sort as numbers (FE-2 before FE-10).
+  function byNum(a, b) { return a.localeCompare(b, undefined, { sensitivity: 'base', numeric: true }); }
+  // Walk order inside a place: floor first (no floor last), then unit number.
+  function byWalk(a, b) { return (a.floor ? a.floor : '\uffff').localeCompare(b.floor ? b.floor : '\uffff') || byNum(a.id, b.id); }
+  // Saved screen choices (which sections are open, last place checked). Local only, never sent to the Sheet.
+  function uiState() { if (!S.ui || !S.ui.open) S.ui = { open: {}, last: S.ui && S.ui.last || '' }; return S.ui; }
+  function isOpen(scope, key, dflt) { var o = uiState().open[scope]; return o && key in o ? o[key] : dflt; }
+  function setOpen(scope, key, v) { var u = uiState(); u.open[scope] = u.open[scope] || {}; u.open[scope][key] = v; save(); }
   function findItem(id) { return S.items.filter(function (i) { return i.id === id; })[0]; }
   function connected() { return !!(S.settings.url && S.settings.token); }
 
@@ -227,18 +235,84 @@
     else if (n) { b.textContent = 'Waiting to send: ' + n; b.classList.add('waiting'); }
     else if (!connected()) b.textContent = 'Not connected';
     else b.textContent = 'All sent';
-    b.onclick = function () { location.hash = '#/settings'; };
+    b.onclick = function () { navTo('#/settings'); };
   }
 
   // ---------- views ----------
   var main = document.getElementById('main');
   var titleEl = document.getElementById('title');
   var backEl = document.getElementById('back');
+  var homeEl = document.getElementById('home');
   var failDraft = null; // {id, chips:[], photoName, photoBlob, note}
 
-  function setHead(title, back) {
+  // ---------- navigation ----------
+  // Screens form a tree: Home > Place > Unit (> Move), Home > Add, Home > Settings. Back always goes to the
+  // logical parent. The browser history holds at most two of our entries, [Home, current screen]: moving between
+  // screens replaces the current entry, so 10 checks never leave 10 entries for the phone's back button to walk through.
+  // Phone/browser back from a deep screen is caught in onPop and shown as the parent. Why: Travis 12/18, "hit Back over and over".
+  var HOME = '#/';
+  var KNOWN = { b: 1, u: 1, add: 1, place: 1, move: 1, settings: 1, done: 1 };
+  var curHash = null; // the screen on show
+  var goingHome = false; // set while our own Home/Back button steps back to the Home entry
+  var scrollMem = {}; // list screens remember where you were
+  function enc(s) { return encodeURIComponent(s); }
+  function hashParts(hash) { var p = (hash || HOME).replace(/^#\/?/, '').split('/'); return { name: p[0], arg: p[1] ? decodeURIComponent(p[1]) : '' }; }
+  function isHome(hash) { return !KNOWN[hashParts(hash).name]; }
+  function isList(hash) { var n = hashParts(hash).name; return !n || n === 'b' || !KNOWN[n]; }
+  function parentOf(hash) {
+    var p = hashParts(hash);
+    switch (p.name) {
+      case 'b': case 'place': case 'settings': return HOME;
+      case 'u': var it = findItem(p.arg); return it ? '#/b/' + enc(it.building) : HOME;
+      case 'move': return '#/u/' + enc(p.arg);
+      case 'add': return p.arg ? '#/b/' + enc(p.arg) : HOME;
+      case 'done': return '#/b/' + enc(p.arg);
+      default: return null;
+    }
+  }
+  function stateD() { return history.state && history.state.smc ? history.state.d : 9; }
+  // Go to a screen. From Home it adds one history entry; from any other screen it replaces the current one.
+  function navTo(hash) {
+    if (isHome(hash)) return navHome();
+    if (hash === curHash) return;
+    if (isHome(curHash || HOME)) history.pushState({ smc: 1, d: 1 }, '', hash);
+    else history.replaceState({ smc: 1, d: stateD() }, '', hash);
+    route();
+  }
+  function navHome() {
+    if (isHome(curHash || HOME)) { route(); return; }
+    if (stateD() === 1) { goingHome = true; history.go(-1); return; } // the entry behind us is Home
+    history.replaceState({ smc: 1, d: 0 }, '', HOME);
+    route();
+  }
+  function navUp() { var par = parentOf(curHash); if (par) navTo(par); }
+  function rememberScroll() { if (curHash && isList(curHash)) scrollMem[curHash] = window.scrollY; }
+  function route(force) {
+    var hash = location.hash || HOME;
+    if (!force && hash === curHash) return;
+    rememberScroll();
+    curHash = hash; searchQ = '';
+    render();
+    main.focus({ preventScroll: true });
+    window.scrollTo(0, isList(hash) ? (scrollMem[hash] || 0) : 0);
+  }
+  // Re-draw the list on screen without losing the scroll spot (filter taps, background sync).
+  function rerender() { var y = window.scrollY; render(); window.scrollTo(0, y); }
+  function onPop(e) {
+    var landed = location.hash || HOME;
+    var viaHome = goingHome; goingHome = false;
+    // Phone back button from a deep screen lands on our Home entry: show that screen's parent instead of Home.
+    if (!viaHome && e && e.state && e.state.smc && e.state.d === 0 && isHome(landed) && curHash && !isHome(curHash)) {
+      var par = parentOf(curHash);
+      if (par && !isHome(par)) { rememberScroll(); history.pushState({ smc: 1, d: 1 }, '', par); route(); return; }
+    }
+    route();
+  }
+
+  function setHead(title, parent) {
     titleEl.textContent = title; document.title = title + ' - Extinguisher Check';
-    backEl.hidden = !back; backEl.onclick = function () { history.length > 1 ? history.back() : (location.hash = back); };
+    backEl.hidden = !parent; backEl.onclick = navUp;
+    homeEl.hidden = !parent; homeEl.onclick = navHome;
   }
 
   // All places as {name, group}. Older saved data (a plain buildings list) and units whose place is missing from the list count as Buildings.
@@ -278,16 +352,42 @@
     sync();
     return h('div', { class: 'searchbar', role: 'search' }, inp, clr);
   }
-  function unitRow(it, dm, stor, showPlace) {
+  function unitRow(it, dm, stor, showPlace, hideFloor) {
     var r = dm[it.id], warns = unitWarnings(it);
-    var sub = [showPlace ? it.building : '', it.floor ? 'Floor ' + it.floor : '', it.location, kindOf(it) === AED ? (it.model || 'AED') : [it.type, it.size].filter(Boolean).join(' ')].filter(Boolean).join(' - ');
+    var sub = [showPlace ? it.building : '', it.floor && !hideFloor ? 'Floor ' + it.floor : '', it.location, kindOf(it) === AED ? (it.model || 'AED') : [it.type, it.size].filter(Boolean).join(' ')].filter(Boolean).join(' - ');
     var ucol = h('span', { class: 'ucol' }, h('strong', { class: 'uid' }, it.id), sub ? h('span', { class: 'usub' }, sub) : null);
-    warns.forEach(function (w) { ucol.appendChild(h('small', { class: 'uwarn' + (w.over ? ' over' : '') }, '\u26A0\uFE0E ' + w.text)); });
-    return h('button', { class: 'btn', type: 'button', onclick: function () { location.hash = '#/u/' + encodeURIComponent(it.id); } },
+    warns.forEach(function (w) { ucol.appendChild(h('small', { class: 'uwarn' + (w.over ? ' over' : '') }, '⚠︎ ' + w.text)); });
+    return h('button', { class: 'btn', type: 'button', onclick: function () { navTo('#/u/' + enc(it.id)); } },
       ucol,
       (stor && !r) ? null : h('span', { class: 'status ' + (r === 'PASS' ? 'pass' : r === 'FAIL' ? 'fail' : '') }, r === 'PASS' ? 'PASS' : r === 'FAIL' ? 'FAIL' : 'not done'));
   }
   function noMatch() { return h('div', { class: 'empty', role: 'status' }, h('strong', null, 'No units match'), h('span', null, 'Try fewer letters, or clear the search.')); }
+
+  // A section you can fold shut: one big button (chevron, name, tail text) over a body. open state is saved by onToggle.
+  function section(name, tail, open, body, onToggle) {
+    var chev = h('span', { class: 'chev2', 'aria-hidden': 'true' });
+    var btn = h('button', { class: 'sec-btn', type: 'button' }, chev, h('span', { class: 'sec-name' }, h('strong', null, name), tail));
+    function paint() { chev.textContent = open ? '▾' : '▸'; btn.setAttribute('aria-expanded', open ? 'true' : 'false'); body.hidden = !open; }
+    btn.addEventListener('click', function () { open = !open; paint(); onToggle(open); });
+    paint();
+    return h('div', { class: 'sec' }, h('h2', { class: 'sec-h' }, btn), body);
+  }
+
+  // Home: one compact line per place (name, count, thin progress bar).
+  function placeCard(p, dm) {
+    var b = p.name, its = itemsIn(b);
+    var go = function () { navTo('#/b/' + enc(b)); };
+    var chev = h('span', { class: 'chev', 'aria-hidden': 'true' }, '›');
+    if (p.group === 'Storage') {
+      return h('button', { class: 'bcard compact', type: 'button', onclick: go },
+        h('span', { class: 'brow' }, h('span', { class: 'bname' }, b), h('span', { class: 'count' }, its.length + (its.length === 1 ? ' unit' : ' units') + ' stored'), chev));
+    }
+    var done = its.filter(function (i) { return dm[i.id]; }).length;
+    var pct = its.length ? Math.round(100 * done / its.length) : 0, all = its.length && done === its.length;
+    return h('button', { class: 'bcard compact', type: 'button', onclick: go },
+      h('span', { class: 'brow' }, h('span', { class: 'bname' }, b), all ? h('span', { class: 'tag ok' }, '✓ All done') : h('span', { class: 'count' }, done + ' of ' + its.length + ' done'), chev),
+      h('span', { class: 'bar', 'aria-hidden': 'true' }, h('span', { style: 'width:' + pct + '%' })));
+  }
 
   function viewHome() {
     setHead('Pick a place', null);
@@ -299,7 +399,7 @@
       var q = searchQ;
       body.hidden = !!q; results.replaceChildren();
       if (!q) return;
-      var hits = S.items.filter(function (i) { return matchUnit(i, q); }).sort(function (a, c) { return byLabel(a.building, c.building) || byLabel(a.id, c.id); });
+      var hits = S.items.filter(function (i) { return matchUnit(i, q); }).sort(function (a, c) { return byLabel(a.building, c.building) || byNum(a.id, c.id); });
       if (!hits.length) results.appendChild(noMatch());
       else { results.appendChild(h('div', { class: 'count big-count' }, hits.length + (hits.length === 1 ? ' unit' : ' units') + ' found')); hits.forEach(function (i) { results.appendChild(unitRow(i, dm, isStorage(i.building), true)); }); }
     }
@@ -307,36 +407,43 @@
     root.appendChild(results);
     root.appendChild(body);
     var top = root; root = body; // the rest of the screen hides while a search is showing
+    // One tap back to the place you were walking.
+    var last = uiState().last, lastPlace = last && list.filter(function (p) { return p.name === last && p.group !== 'Storage'; })[0];
+    if (lastPlace) {
+      var lits = itemsIn(last), lleft = lits.length - lits.filter(function (i) { return dm[i.id]; }).length;
+      if (lleft > 0) root.appendChild(h('button', { class: 'btn primary', type: 'button', style: 'margin:0 0 6px', onclick: function () { navTo('#/b/' + enc(last)); } }, 'Continue in ' + last + ' (' + lleft + ' left)'));
+    }
     if (!list.length) root.appendChild(h('div', { class: 'empty' }, h('strong', null, 'No places yet'), h('span', null, 'Open Settings, then tap Sync now to load your places from the Sheet.')));
     groupNames(list).forEach(function (g) {
-      root.appendChild(h('h2', { class: 'gh' }, g));
-      list.filter(function (p) { return p.group === g; }).forEach(function (p) {
-        var b = p.name, its = itemsIn(b);
-        if (p.group === 'Storage') {
-          root.appendChild(h('button', { class: 'bcard', type: 'button', onclick: function () { location.hash = '#/b/' + encodeURIComponent(b); } },
-            h('span', { class: 'brow' }, h('span', { class: 'bname' }, b), h('span', { class: 'chev', 'aria-hidden': 'true' }, '\u203A')),
-            h('span', { class: 'count' }, its.length + (its.length === 1 ? ' unit' : ' units') + ' stored')));
-          return;
-        }
-        var done = its.filter(function (i) { return dm[i.id]; }).length;
-        var pct = its.length ? Math.round(100 * done / its.length) : 0, all = its.length && done === its.length;
-        root.appendChild(h('button', { class: 'bcard', type: 'button', onclick: function () { location.hash = '#/b/' + encodeURIComponent(b); } },
-          h('span', { class: 'brow' }, h('span', { class: 'bname' }, b), all ? h('span', { class: 'tag ok' }, '\u2713 All done') : null, h('span', { class: 'chev', 'aria-hidden': 'true' }, '\u203A')),
-          h('span', { class: 'count' }, done + ' of ' + its.length + ' done'),
-          h('span', { class: 'bar', 'aria-hidden': 'true' }, h('span', { style: 'width:' + pct + '%' }))));
+      var inG = list.filter(function (p) { return p.group === g; }), gb = h('div'), tot = 0, dn = 0, units = 0;
+      inG.forEach(function (p) {
+        var its = itemsIn(p.name); units += its.length;
+        if (g !== 'Storage') { tot += its.length; dn += its.filter(function (i) { return dm[i.id]; }).length; }
+        gb.appendChild(placeCard(p, dm));
       });
+      var tail = g === 'Storage' ? ' - ' + units + (units === 1 ? ' unit' : ' units') : (tot ? ' - ' + dn + ' of ' + tot + ' done' : ' - no units yet');
+      root.appendChild(section(g, tail, isOpen('home', g, true), gb, function (v) { setOpen('home', g, v); }));
     });
-    root.appendChild(h('button', { class: 'btn primary', type: 'button', onclick: function () { location.hash = '#/add'; } }, 'Add extinguisher or AED'));
-    root.appendChild(h('button', { class: 'btn', type: 'button', style: 'justify-content:center', onclick: function () { location.hash = '#/place'; } }, 'Add a place'));
-    root.appendChild(h('button', { class: 'btn quiet', type: 'button', onclick: function () { location.hash = '#/settings'; } }, 'Settings'));
+    root.appendChild(h('button', { class: 'btn primary', type: 'button', onclick: function () { navTo('#/add'); } }, 'Add extinguisher or AED'));
+    root.appendChild(h('button', { class: 'btn', type: 'button', style: 'justify-content:center', onclick: function () { navTo('#/place'); } }, 'Add a place'));
+    root.appendChild(h('button', { class: 'btn quiet', type: 'button', onclick: function () { navTo('#/settings'); } }, 'Settings'));
     fill();
     main.replaceChildren(top);
   }
 
+  // Place screen: filter (All / Not done / Fails), floors you can fold, finished units tucked into one group at the bottom.
+  var viewFilter = {}; // place name -> 'all' | 'notdone' | 'fails'; kept while the app stays open
+  var FILTERS = [['all', 'All'], ['notdone', 'Not done'], ['fails', 'Fails']];
+  function filterFor(b, left) {
+    var f = viewFilter[b];
+    if (!f || (f === 'notdone' && !left)) f = left ? 'notdone' : 'all';
+    return f;
+  }
   function viewBuilding(b) {
-    setHead(b, '#/');
-    var dm = doneMap(), its = itemsIn(b).sort(function (a, c) { return byLabel(a.id, c.id); });
-    var done = its.filter(function (i) { return dm[i.id]; }).length;
+    setHead(b, HOME);
+    var dm = doneMap(), its = itemsIn(b).sort(byWalk);
+    var done = its.filter(function (i) { return dm[i.id]; }).length, left = its.length - done;
+    var fails = its.filter(function (i) { return dm[i.id] === 'FAIL'; }).length;
     var root = h('div');
     var stor = isStorage(b);
     if (stor) root.appendChild(h('div', { class: 'count big-count' }, its.length + (its.length === 1 ? ' unit' : ' units') + ' stored. Checking these is optional.'));
@@ -345,24 +452,94 @@
       root.appendChild(h('div', { class: 'bar', 'aria-hidden': 'true' }, h('span', { style: 'width:' + (its.length ? Math.round(100 * done / its.length) : 0) + '%' })));
     }
     if (!its.length) root.appendChild(h('div', { class: 'empty' }, h('strong', null, 'Nothing here yet'), h('span', null, stor ? 'Move a unit here from its own screen, or tap Add at the bottom.' : 'Tap Add at the bottom to enter the first extinguisher or AED.')));
-    var list = h('div', { 'aria-live': 'polite' });
+    var list = h('div', { 'aria-live': 'polite' }), fbar = null, fbtns = [];
+    function paintFilters() {
+      var cur = filterFor(b, left), n = { all: its.length, notdone: left, fails: fails };
+      fbtns.forEach(function (bt) { var on = bt.dataset.f === cur; bt.setAttribute('aria-pressed', on ? 'true' : 'false'); bt.replaceChildren((on ? '✓ ' : '') + bt.dataset.l + ' ', h('small', { class: 'seg-n' }, n[bt.dataset.f])); });
+    }
+    function row(it, hideFloor) { return unitRow(it, dm, stor, false, hideFloor); }
     function fill() {
       list.replaceChildren();
-      var shown = searchQ ? its.filter(function (i) { return matchUnit(i, searchQ); }) : its;
-      if (its.length && !shown.length) list.appendChild(noMatch());
-      // Floor first (no floor last), then unit number. Headings only when some unit has a floor.
-      shown = shown.slice().sort(function (a, c) { return (a.floor ? a.floor : '\uffff').localeCompare(c.floor ? c.floor : '\uffff') || byLabel(a.id, c.id); });
-      var anyFloor = shown.some(function (i) { return i.floor; }), last = null;
-      shown.forEach(function (it) {
-        var key = it.floor || '';
-        if (anyFloor && key !== last) { list.appendChild(h('h2', { class: 'gh' }, key ? 'Floor ' + key : 'No floor set')); last = key; }
-        list.appendChild(unitRow(it, dm, stor, false));
-      });
+      var q = searchQ, f = stor ? 'all' : filterFor(b, left);
+      if (fbar) fbar.hidden = !!q; // a search looks through the whole place, so the filter steps aside
+      var shown = its;
+      if (q) shown = its.filter(function (i) { return matchUnit(i, q); });
+      else if (f === 'notdone') shown = its.filter(function (i) { return !dm[i.id]; });
+      else if (f === 'fails') shown = its.filter(function (i) { return dm[i.id] === 'FAIL'; });
+      if (its.length && !shown.length) {
+        list.appendChild(q ? noMatch() : h('div', { class: 'empty', role: 'status' }, h('strong', null, f === 'fails' ? 'No fails this month' : 'Nothing left to check here'), h('span', null, 'Tap All to see every unit.')));
+      }
+      var anyFloor = its.some(function (i) { return i.floor; });
+      if (!anyFloor || (f === 'fails' && !q)) shown.forEach(function (it) { list.appendChild(row(it)); });
+      else {
+        var keys = [], by = {};
+        shown.forEach(function (i) { var k = i.floor || ''; if (!by[k]) { by[k] = []; keys.push(k); } by[k].push(i); });
+        keys.forEach(function (k) {
+          var all = its.filter(function (i) { return (i.floor || '') === k; }), dn = all.filter(function (i) { return dm[i.id]; }).length;
+          var fb = h('div'); by[k].forEach(function (it) { fb.appendChild(row(it, true)); }); // the floor heading says the floor
+          list.appendChild(section(k ? 'Floor ' + k : 'No floor set', stor ? ' - ' + all.length + (all.length === 1 ? ' unit' : ' units') : ' - ' + dn + ' of ' + all.length + ' done', q ? true : isOpen(b, 'f:' + k, stor || all.length - dn > 0), fb, function (v) { if (!q) setOpen(b, 'f:' + k, v); }));
+        });
+      }
+      if (!q && !stor && f === 'notdone' && done) {
+        var db = h('div'); its.filter(function (i) { return dm[i.id]; }).forEach(function (it) { db.appendChild(row(it)); });
+        list.appendChild(section('Done this month', ' (' + done + ')', isOpen(b, 'done', false), db, function (v) { setOpen(b, 'done', v); }));
+      }
     }
     if (its.length) root.appendChild(searchBox('Search this place', fill));
+    if (its.length && !stor) {
+      fbar = h('div', { class: 'floors seg', role: 'group', 'aria-label': 'Show which units' });
+      FILTERS.forEach(function (f) {
+        var bt = h('button', { class: 'floor-btn', type: 'button', 'data-f': f[0], 'data-l': f[1], onclick: function () {
+          viewFilter[b] = f[0]; paintFilters(); fill();
+        } });
+        fbtns.push(bt); fbar.appendChild(bt);
+      });
+      root.appendChild(fbar); paintFilters();
+    }
     root.appendChild(list);
     fill();
-    root.appendChild(h('button', { class: 'btn primary', type: 'button', onclick: function () { location.hash = '#/add/' + encodeURIComponent(b); } }, 'Add to ' + b));
+    root.appendChild(h('button', { class: 'btn primary', type: 'button', onclick: function () { navTo('#/add/' + enc(b)); } }, 'Add to ' + b));
+    main.replaceChildren(root);
+  }
+
+  // The next unit still to check in the same place: same floor first, then the following floors, by number. Never the unit passed in.
+  function nextToCheck(cur) {
+    var dm = doneMap(), O = itemsIn(cur.building).sort(byWalk), n = O.length, i = O.findIndex(function (u) { return u.id === cur.id; });
+    function scan(sameFloor) {
+      for (var k = 1; k < n; k++) {
+        var u = O[(i + k) % n];
+        if (!dm[u.id] && (!sameFloor || (u.floor || '') === (cur.floor || ''))) return u;
+      }
+      return null;
+    }
+    return scan(true) || scan(false);
+  }
+  function prevUnit(cur) {
+    var O = itemsIn(cur.building).sort(byWalk), i = O.findIndex(function (u) { return u.id === cur.id; });
+    return i > 0 ? O[i - 1] : null;
+  }
+  // After PASS/FAIL is saved: show the next unit to check, or the "All done" screen. Stored spares just go back to their list.
+  function afterCheck(it, result) {
+    uiState().last = it.building; save();
+    toast(it.id + ' ' + result + ' saved');
+    if (isStorage(it.building)) { navTo('#/b/' + enc(it.building)); return; }
+    var nx = nextToCheck(it);
+    navTo(nx ? '#/u/' + enc(nx.id) : '#/done/' + enc(it.building));
+  }
+
+  function viewDone(b) {
+    var its = itemsIn(b), dm = doneMap();
+    var left = its.filter(function (i) { return !dm[i.id]; }).length;
+    if (left && !isStorage(b)) { navTo('#/b/' + enc(b)); return; } // still units to check: back to the list
+    setHead('All done', HOME);
+    var failed = its.filter(function (i) { return dm[i.id] === 'FAIL'; });
+    var root = h('div');
+    root.appendChild(h('div', { class: 'card', role: 'status' },
+      h('h2', null, '✓ All done in ' + b),
+      h('div', null, its.length + ' of ' + its.length + ' checked this month.'),
+      h('div', null, failed.length ? failed.length + ' failed: ' + failed.map(function (i) { return i.id; }).join(', ') : 'No fails.')));
+    root.appendChild(h('button', { class: 'btn primary', type: 'button', onclick: navHome }, 'Back to places'));
+    root.appendChild(h('button', { class: 'btn', type: 'button', style: 'justify-content:center', onclick: function () { navTo('#/b/' + enc(b)); } }, 'Stay here'));
     main.replaceChildren(root);
   }
 
@@ -381,9 +558,9 @@
 
   function viewUnit(id) {
     var it = findItem(id);
-    if (!it) { location.hash = '#/'; return; }
+    if (!it) { navTo(HOME); return; }
     var kind = kindOf(it);
-    setHead(it.id, '#/b/' + encodeURIComponent(it.building));
+    setHead(it.id, parentOf('#/u/' + enc(it.id)));
     if (!failDraft || failDraft.id !== id) failDraft = null;
     var root = h('div'), dm = doneMap();
     var detail = kind === AED
@@ -393,6 +570,11 @@
     detail.filter(Boolean).forEach(function (d) { card.appendChild(h('div', null, d)); });
     if (it.floor) card.insertBefore(h('div', null, 'Floor ' + it.floor), card.children[2] || null);
     if (dm[it.id]) card.appendChild(h('div', { class: 'muted' }, 'This month: ' + dm[it.id]));
+    var stor = isStorage(it.building), nextU = stor ? null : nextToCheck(it), prevU = stor ? null : prevUnit(it);
+    if (!stor) {
+      var leftN = itemsIn(it.building).filter(function (u) { return !dm[u.id]; }).length;
+      card.appendChild(h('div', { class: 'muted' }, leftN + (leftN === 1 ? ' unit' : ' units') + ' left to check in ' + it.building));
+    }
     root.appendChild(card);
     expiryWarnings(it).forEach(function (w) { root.appendChild(h('div', { class: 'note', role: 'alert' }, '\u26A0\uFE0E Warning: ' + w)); });
     var an = annualInfo(it);
@@ -406,13 +588,19 @@
       root.appendChild(h('div', { class: 'big-row' },
         h('button', { class: 'big pass', type: 'button', onclick: function () {
           recordCheck(it, 'PASS', '', '', noteIn.value.trim());
-          toast(it.id + ' PASS saved');
-          location.hash = '#/b/' + encodeURIComponent(it.building);
+          afterCheck(it, 'PASS');
         } }, '✓ PASS'),
         h('button', { class: 'big fail', type: 'button', onclick: function () {
           failDraft = { id: id, chips: [], photoName: '', photoBlob: null, note: noteIn.value.trim() }; viewUnit(id);
         } }, '✕ FAIL')));
-      root.appendChild(h('button', { class: 'btn', type: 'button', style: 'justify-content:center;margin-top:14px', onclick: function () { location.hash = '#/move/' + encodeURIComponent(id); } }, 'Move'));
+      if (prevU || nextU) {
+        // Walk buttons: Prev goes back one unit, Skip jumps to the next unit that still needs a check, without saving this one.
+        var walk = h('div', { class: 'nav-row' });
+        walk.appendChild(prevU ? h('button', { class: 'btn', type: 'button', onclick: function () { navTo('#/u/' + enc(prevU.id)); } }, h('span', null, '‹ Prev', h('small', null, prevU.id))) : h('span'));
+        walk.appendChild(nextU ? h('button', { class: 'btn', type: 'button', onclick: function () { navTo('#/u/' + enc(nextU.id)); } }, h('span', null, 'Skip ›', h('small', null, nextU.id))) : h('span'));
+        root.appendChild(walk);
+      }
+      root.appendChild(h('button', { class: 'btn', type: 'button', style: 'justify-content:center;margin-top:6px', onclick: function () { navTo('#/move/' + enc(id)); } }, 'Move'));
     } else {
       root.appendChild(h('h2', null, 'Why did it fail?'));
       var chips = h('div', { class: 'chips', role: 'group', 'aria-label': 'Fail reasons' });
@@ -448,8 +636,8 @@
         if (!failDraft.chips.length) { toast('Tap at least one reason'); return; }
         var d = failDraft, go = function () {
           recordCheck(it, 'FAIL', d.chips.join('; '), d.photoName, noteIn2.value.trim());
-          failDraft = null; toast(it.id + ' FAIL saved');
-          location.hash = '#/b/' + encodeURIComponent(it.building);
+          failDraft = null;
+          afterCheck(it, 'FAIL');
         };
         if (d.photoBlob) photoPut(d.photoName, d.photoBlob).then(go, function () { d.photoName = ''; toast('Photo not saved, check saved without it'); go(); });
         else go();
@@ -461,12 +649,12 @@
 
   // Floor: three big buttons (1, 2, 3), optional. Tap the chosen one again to clear it. The word "Floor" and a check mark show the choice, not color alone.
   var FLOORS = ['1', '2', '3'];
-  function floorPicker(selected) {
+  function floorPicker(selected, onChange) {
     var cur = selected || '', btns = [];
     var wrap = h('div', { class: 'floors', role: 'group', 'aria-label': 'Floor (optional)' });
     function paint() { btns.forEach(function (b) { var on = b.dataset.f === cur; b.setAttribute('aria-pressed', on ? 'true' : 'false'); b.textContent = (on ? '\u2713 ' : '') + 'Floor ' + b.dataset.f; }); }
     FLOORS.forEach(function (f) {
-      var b = h('button', { class: 'floor-btn', type: 'button', 'data-f': f, onclick: function () { cur = (cur === f) ? '' : f; paint(); } });
+      var b = h('button', { class: 'floor-btn', type: 'button', 'data-f': f, onclick: function () { cur = (cur === f) ? '' : f; paint(); if (onChange) onChange(cur); } });
       btns.push(b); wrap.appendChild(b);
     });
     paint();
@@ -486,8 +674,8 @@
 
   function viewMove(id) {
     var it = findItem(id);
-    if (!it) { location.hash = '#/'; return; }
-    setHead('Move ' + it.id, '#/u/' + encodeURIComponent(it.id));
+    if (!it) { navTo(HOME); return; }
+    setHead('Move ' + it.id, '#/u/' + enc(it.id));
     var root = h('div'), msg = h('div', { id: 'movemsg', 'aria-live': 'polite' });
     root.appendChild(h('div', { class: 'card' }, h('h2', null, 'Now: ' + (it.location || '(no location)')), h('div', { class: 'muted' }, [it.building, it.floor ? 'Floor ' + it.floor : ''].filter(Boolean).join(' - '))));
     var sel = placePicker('mplace', it.building), loc = h('input', { id: 'mloc', type: 'text', autocomplete: 'off' });
@@ -504,9 +692,9 @@
       enqueue('move', { date: todayStr(now), time: timeStr(now), itemId: it.id, toPlace: to, toLocation: where, toFloor: fl.get(), movedBy: S.settings.name || '' });
       it.building = to; it.location = where; it.floor = fl.get();
       toast(it.id + ' moved to ' + to);
-      location.hash = '#/b/' + encodeURIComponent(to);
+      navTo('#/b/' + enc(to));
     } }, 'Save move'));
-    root.appendChild(h('button', { class: 'btn quiet', type: 'button', onclick: function () { location.hash = '#/u/' + encodeURIComponent(it.id); } }, 'Cancel'));
+    root.appendChild(h('button', { class: 'btn quiet', type: 'button', onclick: function () { navTo('#/u/' + enc(it.id)); } }, 'Cancel'));
     main.replaceChildren(root);
   }
 
@@ -539,9 +727,10 @@
     return { input: inp, el: h('div', null, h('label', { for: id }, label), inp) };
   }
 
-  var addDraft = { kind: EXT, pack: true, ped: false };
+  // What the Add screen remembers between units: place, floor, kind, type/size/model (the same row of units is usually added in one go), and the location while you switch kinds.
+  var addDraft = { kind: EXT, pack: true, ped: false, type: 'ABC', size: '', model: '', loc: '' };
   function viewAddPlace() {
-    setHead('Add a place', '#/');
+    setHead('Add a place', HOME);
     var root = h('div'), msg = h('div', { id: 'placemsg', 'aria-live': 'polite' });
     var nameIn = h('input', { id: 'pname', type: 'text', autocomplete: 'off' });
     var gSel = h('select', { id: 'pgroup' });
@@ -557,13 +746,13 @@
       var row = { name: name, group: gSel.value };
       S.places.push(row); enqueue('place', row);
       toast('Saved ' + name);
-      location.hash = '#/';
+      navTo(HOME);
     } }, 'Save place'));
-    root.appendChild(h('button', { class: 'btn quiet', type: 'button', onclick: function () { location.hash = '#/'; } }, 'Cancel'));
+    root.appendChild(h('button', { class: 'btn quiet', type: 'button', onclick: function () { navTo(HOME); } }, 'Cancel'));
     main.replaceChildren(root);
   }
   function viewAdd(preBuilding) {
-    setHead('Add a unit', '#/');
+    setHead('Add a unit', HOME);
     if (preBuilding) addDraft.building = preBuilding;
     var root = h('div'), msg = h('div', { id: 'addmsg', 'aria-live': 'polite' });
     var kind = addDraft.kind;
@@ -571,23 +760,26 @@
     kSel.value = kind;
     kSel.addEventListener('change', function () { addDraft.kind = kSel.value; viewAdd(); });
     var bSel = placePicker('bld', addDraft.building);
+    bSel.addEventListener('change', function () { addDraft.building = bSel.value; });
     var idIn = h('input', { id: 'unitid', type: 'text', value: nextId(kind === AED ? 'AED' : 'FE'), autocomplete: 'off', autocapitalize: 'characters' });
-    var loc = h('input', { id: 'loc', type: 'text', autocomplete: 'off' });
+    var loc = h('input', { id: 'loc', type: 'text', value: addDraft.loc, autocomplete: 'off' });
+    loc.addEventListener('input', function () { addDraft.loc = loc.value; });
     root.appendChild(h('label', { for: 'kind' }, 'What is it?')); root.appendChild(kSel);
     root.appendChild(h('label', { for: 'bld' }, 'Place')); root.appendChild(bSel);
-    var fl = floorPicker(addDraft.floor); root.appendChild(fl.el);
+    var fl = floorPicker(addDraft.floor, function (v) { addDraft.floor = v; }); root.appendChild(fl.el);
     root.appendChild(h('label', { for: 'unitid' }, 'Unit number (change it to match the number painted on the unit)')); root.appendChild(idIn);
     root.appendChild(h('label', { for: 'loc' }, 'Location (like "Hall by room 12")')); root.appendChild(loc);
     var typeSel, sizeIn, modelIn, padIn, batIn, annIn, packIn, pedIn;
     if (kind === EXT) {
       typeSel = h('select', { id: 'typ' }); EXT_TYPES.forEach(function (t) { typeSel.appendChild(h('option', { value: t }, t)); });
-      sizeIn = h('input', { id: 'siz', type: 'text', placeholder: '5 lb', autocomplete: 'off' });
+      typeSel.value = addDraft.type;
+      sizeIn = h('input', { id: 'siz', type: 'text', value: addDraft.size, placeholder: '5 lb', autocomplete: 'off' });
       root.appendChild(h('label', { for: 'typ' }, 'Type')); root.appendChild(typeSel);
       root.appendChild(h('label', { for: 'siz' }, 'Size (like 5 lb)')); root.appendChild(sizeIn);
       annIn = h('input', { id: 'ann', type: 'date' });
       root.appendChild(h('label', { for: 'ann' }, 'Last annual (from the tag, optional)')); root.appendChild(annIn);
     } else {
-      modelIn = h('input', { id: 'mdl', type: 'text', autocomplete: 'off' });
+      modelIn = h('input', { id: 'mdl', type: 'text', value: addDraft.model, autocomplete: 'off' });
       root.appendChild(h('label', { for: 'mdl' }, 'Model')); root.appendChild(modelIn);
       var packF = dateField('pack', 'Pad/battery pack expires'), padF = dateField('pad', 'Pad expiration date'), batF = dateField('bat', 'Battery expiration date'), pedF = dateField('ped', 'Pediatric pads expire');
       padIn = padF.input; batIn = batF.input; packIn = packF.input; pedIn = pedF.input;
@@ -599,7 +791,7 @@
       showDates();
     }
     root.appendChild(msg);
-    root.appendChild(h('button', { class: 'btn primary', type: 'button', style: 'margin-top:14px', onclick: function () {
+    function addSave(finish) {
       if (!bSel.value) { msg.textContent = 'Pick a place first. Open Settings and tap Sync now if the list is empty.'; return; }
       var newId = idIn.value.trim().toUpperCase();
       if (!newId) { msg.textContent = 'Type the unit number.'; idIn.focus(); return; }
@@ -611,16 +803,21 @@
         model: kind === AED ? modelIn.value.trim() : '', lastAnnual: kind === AED ? '' : annIn.value, padExpires: kind === AED ? (addDraft.pack ? packIn.value : padIn.value) : '', batteryExpires: kind === AED ? (addDraft.pack ? packIn.value : batIn.value) : '',
         pedPadsExpires: kind === AED && addDraft.ped ? pedIn.value : '' };
       S.items.push(row); enqueue('item', row);
-      addDraft.building = row.building; addDraft.floor = row.floor;
+      addDraft.building = row.building; addDraft.floor = row.floor; addDraft.loc = '';
+      if (kind === EXT) { addDraft.type = row.type; addDraft.size = row.size; } else addDraft.model = row.model;
+      if (finish) { toast('Saved ' + row.id); navTo('#/b/' + enc(row.building)); return; }
       toast('Saved ' + row.id + '. Add the next one.');
       viewAdd();
-    } }, 'Save'));
-    root.appendChild(h('button', { class: 'btn quiet', type: 'button', onclick: function () { location.hash = '#/b/' + encodeURIComponent(bSel.value || ''); } }, 'Done adding'));
+      var nextIn = document.getElementById('unitid'); window.scrollTo(0, 0); nextIn.focus(); nextIn.select();
+    }
+    root.appendChild(h('button', { class: 'btn primary', type: 'button', style: 'margin-top:14px', onclick: function () { addSave(false); } }, 'Save and add another'));
+    root.appendChild(h('button', { class: 'btn', type: 'button', style: 'justify-content:center', onclick: function () { addSave(true); } }, 'Save and finish'));
+    root.appendChild(h('button', { class: 'btn quiet', type: 'button', onclick: function () { navTo(bSel.value ? '#/b/' + enc(bSel.value) : HOME); } }, 'Done adding'));
     main.replaceChildren(root);
   }
 
   function viewSettings() {
-    setHead('Settings', '#/');
+    setHead('Settings', HOME);
     var root = h('div');
     var url = h('input', { id: 's-url', type: 'url', value: S.settings.url, autocomplete: 'off', autocapitalize: 'off' });
     var tok = h('input', { id: 's-tok', type: 'text', value: S.settings.token, autocomplete: 'off', autocapitalize: 'off' });
@@ -648,10 +845,10 @@
 
   function render() {
     renderBadge();
-    var hash = location.hash || '#/', parts = hash.replace(/^#\//, '').split('/');
-    var arg = parts[1] ? decodeURIComponent(parts[1]) : '';
-    switch (parts[0]) {
+    var p = hashParts(curHash || location.hash), arg = p.arg;
+    switch (p.name) {
       case 'b': viewBuilding(arg); break;
+      case 'done': viewDone(arg); break;
       case 'u': viewUnit(arg); break;
       case 'add': viewAdd(arg); break;
       case 'place': viewAddPlace(); break;
@@ -661,15 +858,15 @@
     }
   }
 
-  // After a background sync, redraw only list screens so a half-typed note or form is never wiped.
+  // After a background sync, redraw only list screens (same scroll spot) so a half-typed note or form is never wiped.
   function softRender() {
-    var hash = location.hash || '#/';
     var typing = document.activeElement && document.activeElement.id === 'search';
-    if (!typing && (hash === '#/' || hash.indexOf('#/b/') === 0)) render(); else renderBadge();
+    if (!typing && curHash && isList(curHash)) rerender(); else renderBadge();
   }
 
-  // Re-render on navigation only; flush/pull call render() themselves when data changes.
-  window.addEventListener('hashchange', function () { searchQ = ''; render(); main.focus(); window.scrollTo(0, 0); });
+  // Phone back button / browser back, and a hand-typed address, both come through here.
+  window.addEventListener('popstate', onPop);
+  window.addEventListener('hashchange', function () { route(); });
   window.addEventListener('online', syncAll);
   document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'visible') syncAll(); });
   setInterval(function () { if (S.queue.length) flush(); }, 30000);
@@ -677,7 +874,14 @@
   // Test hook: lets the browser tests read state without poking at storage.
   window.__smc = { state: function () { return S; }, flush: flush, pull: pull, version: VERSION };
 
-  pruneChecks(); save(); render();
+  // First screen. A fresh open on a deep screen (reload, saved link) gets a Home entry put behind it so Back has somewhere to go.
+  if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
+  if (!history.state || !history.state.smc) {
+    var first = location.hash || HOME;
+    if (isHome(first)) history.replaceState({ smc: 1, d: 0 }, '', HOME);
+    else { history.replaceState({ smc: 1, d: 0 }, '', HOME); history.pushState({ smc: 1, d: 1 }, '', first); }
+  }
+  pruneChecks(); save(); route(true);
   syncAll();
 
   if ('serviceWorker' in navigator && location.protocol.indexOf('http') === 0) {
