@@ -2,10 +2,15 @@
 (function () {
   'use strict';
 
-  var VERSION = '1.4.0';
+  var VERSION = '1.6.0';
   var KEY = 'smc.v1';
   var EXT = 'Extinguisher', AED = 'AED';
   var WARN_DAYS = 60;
+  // A new check stays on the phone this long, with Undo showing, before it is sent. The Sheet script can only add
+  // check rows, never remove one, so Undo is only honest while the check has not left the phone (Travis 12/22).
+  var UNDO_MS = 6000;
+  // After a save, ignore PASS / FAIL this long so a double tap cannot record the next unit.
+  var GUARD_MS = 700;
   var GROUPS = ['Buildings', 'Fleet', 'Storage'];
 
   var CHIPS = {};
@@ -20,7 +25,7 @@
 
   // ---------- state ----------
   function defaults() {
-    return { items: [], buildings: [], places: [], checks: [], queue: [], problems: [], settings: { url: '', token: '', name: '' }, lastSync: null, lastError: '', ui: { open: {}, last: '' } };
+    return { items: [], buildings: [], places: [], checks: [], queue: [], problems: [], settings: { url: '', token: '', name: '' }, lastSync: null, lastError: '', ui: { open: {}, last: '' }, walk: [] };
   }
   function load() {
     try {
@@ -122,13 +127,46 @@
     S.checks = S.checks.filter(function (c) { return (c.date || '').indexOf(pre) === 0; });
   }
 
-  // ---------- toast ----------
+  // ---------- toast + Undo ----------
   var toastTimer;
-  function toast(msg) {
+  var held = null; // {qid, id}: the one check still inside its Undo window. In memory only: a reload just sends it.
+  var lockUntil = 0;
+  function tooSoon() { return Date.now() < lockUntil; }
+  function showToast(ms, kids) {
     var t = document.getElementById('toast');
-    t.textContent = msg; t.hidden = false;
+    t.replaceChildren.apply(t, kids); t.hidden = false;
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(function () { t.hidden = true; }, 2500);
+    toastTimer = setTimeout(function () { t.hidden = true; release(); }, ms);
+  }
+  // Ends the Undo window. The check may be sent from here on.
+  function endWindow() {
+    if (!held) return false;
+    held = null;
+    clearTimeout(toastTimer);
+    document.getElementById('toast').hidden = true;
+    return true;
+  }
+  function release() { if (endWindow()) flush(); }
+  // Any other message replaces the Undo pill, so it ends the Undo window first.
+  function toast(msg) { release(); showToast(2500, [h('span', null, msg)]); }
+  function savedPill(it, result) {
+    showToast(UNDO_MS, [h('span', null, it.id + ' ' + result + ' saved'), h('button', { class: 'undo', type: 'button', onclick: undo }, 'Undo')]);
+  }
+  // Takes the held check off the phone as if it was never tapped. An earlier result this month shows again on its own.
+  function undo() {
+    var u = held;
+    if (!u) return;
+    held = null;
+    function mine(x) { return x.qid === u.qid; }
+    if (!S.queue.some(mine)) { toast('Already sent. Open the unit to change it.'); return; }
+    S.queue = S.queue.filter(function (q) { return !mine(q); });
+    S.checks = S.checks.filter(function (c) { return !mine(c); });
+    save(); renderBadge();
+    lockUntil = 0; failDraft = null;
+    toast('Undone: ' + u.id);
+    var hash = '#/u/' + enc(u.id);
+    if (curHash === hash) render(); else navTo(hash);
+    flush();
   }
 
   // ---------- photos (IndexedDB) ----------
@@ -180,11 +218,20 @@
   }
 
   var flushing = false;
+  // What may be sent now: everything in order, stopping at a check that can still be undone.
+  function sendable() {
+    var out = [];
+    for (var i = 0; i < S.queue.length && out.length < 25; i++) {
+      if (held && S.queue[i].qid === held.qid) break;
+      out.push(S.queue[i]);
+    }
+    return out;
+  }
   function flush() {
-    if (flushing || !connected() || !S.queue.length) return Promise.resolve();
+    if (flushing || !connected() || !sendable().length) return Promise.resolve();
     flushing = true; renderBadge();
     function loop() {
-      var batch = S.queue.slice(0, 25);
+      var batch = sendable();
       if (!batch.length) return Promise.resolve();
       return api('POST', { entries: batch.map(function (q) { return { qid: q.qid, kind: q.kind, row: q.row }; }) }).then(function (j) {
         var done = {};
@@ -243,26 +290,27 @@
   var titleEl = document.getElementById('title');
   var backEl = document.getElementById('back');
   var homeEl = document.getElementById('home');
+  var moreEl = document.getElementById('more');
   var failDraft = null; // {id, chips:[], photoName, photoBlob, note}
 
   // ---------- navigation ----------
-  // Screens form a tree: Home > Place > Unit (> Move), Home > Add, Home > Settings. Back always goes to the
+  // Screens form a tree: Home > Place > Unit (> Move), Home > Find, Home > Add, Home > Settings. Back always goes to the
   // logical parent. The browser history holds at most two of our entries, [Home, current screen]: moving between
   // screens replaces the current entry, so 10 checks never leave 10 entries for the phone's back button to walk through.
   // Phone/browser back from a deep screen is caught in onPop and shown as the parent. Why: Travis 12/18, "hit Back over and over".
   var HOME = '#/';
-  var KNOWN = { b: 1, u: 1, add: 1, place: 1, move: 1, settings: 1, done: 1 };
+  var KNOWN = { b: 1, u: 1, add: 1, place: 1, move: 1, settings: 1, done: 1, find: 1 };
   var curHash = null; // the screen on show
   var goingHome = false; // set while our own Home/Back button steps back to the Home entry
   var scrollMem = {}; // list screens remember where you were
   function enc(s) { return encodeURIComponent(s); }
   function hashParts(hash) { var p = (hash || HOME).replace(/^#\/?/, '').split('/'); return { name: p[0], arg: p[1] ? decodeURIComponent(p[1]) : '' }; }
   function isHome(hash) { return !KNOWN[hashParts(hash).name]; }
-  function isList(hash) { var n = hashParts(hash).name; return !n || n === 'b' || !KNOWN[n]; }
+  function isList(hash) { var n = hashParts(hash).name; return !n || n === 'b' || n === 'find' || !KNOWN[n]; }
   function parentOf(hash) {
     var p = hashParts(hash);
     switch (p.name) {
-      case 'b': case 'place': case 'settings': return HOME;
+      case 'b': case 'place': case 'settings': case 'find': return HOME;
       case 'u': var it = findItem(p.arg); return it ? '#/b/' + enc(it.building) : HOME;
       case 'move': return '#/u/' + enc(p.arg);
       case 'add': return p.arg ? '#/b/' + enc(p.arg) : HOME;
@@ -291,9 +339,11 @@
     var hash = location.hash || HOME;
     if (!force && hash === curHash) return;
     rememberScroll();
-    curHash = hash; searchQ = '';
+    curHash = hash; searchQ = ''; detailsOpen = false;
+    closeSheet();
     render();
     main.focus({ preventScroll: true });
+    if (hashParts(hash).name === 'find') document.getElementById('search').focus();
     window.scrollTo(0, isList(hash) ? (scrollMem[hash] || 0) : 0);
   }
   // Re-draw the list on screen without losing the scroll spot (filter taps, background sync).
@@ -309,10 +359,37 @@
     route();
   }
 
-  function setHead(title, parent) {
-    titleEl.textContent = title; document.title = title + ' - Extinguisher Check';
+  // Home button: every deep screen except a place and its All done screen, where Back already leads there.
+  function setHead(title, parent, more) {
+    var name = hashParts(curHash).name;
+    titleEl.textContent = title; titleEl.classList.toggle('long', title.length > 22); document.title = title + ' - Extinguisher Check';
     backEl.hidden = !parent; backEl.onclick = navUp;
-    homeEl.hidden = !parent; homeEl.onclick = navHome;
+    homeEl.hidden = !parent || name === 'b' || name === 'done'; homeEl.onclick = navHome;
+    moreEl.hidden = !more; moreEl.onclick = more || null;
+  }
+
+  // ---------- the "..." sheet ----------
+  var sheetEl = document.getElementById('sheet');
+  function closeSheet() { sheetEl.hidden = true; sheetEl.replaceChildren(); }
+  function openSheet(title, kids) {
+    var box = h('div', { class: 'sheet', role: 'dialog', 'aria-modal': 'true', 'aria-label': title }, h('h2', null, title));
+    kids.forEach(function (k) { box.appendChild(k); });
+    box.appendChild(h('button', { class: 'btn primary', type: 'button', onclick: closeSheet }, 'Close'));
+    sheetEl.replaceChildren(box); sheetEl.hidden = false;
+    box.querySelector('button').focus();
+  }
+  sheetEl.addEventListener('click', function (e) { if (e.target === sheetEl) closeSheet(); });
+  document.addEventListener('keydown', function (e) { if (e.key === 'Escape') closeSheet(); });
+  function sheetBtn(label, hash) { return h('button', { class: 'btn', type: 'button', onclick: function () { closeSheet(); navTo(hash); } }, label); }
+  function homeMenu() {
+    var kids = [sheetBtn('Find a unit', '#/find'), sheetBtn('Add a unit', '#/add'), sheetBtn('Add a place', '#/place'), sheetBtn('Settings', '#/settings')];
+    var stored = walkPlaces().filter(function (p) { return p.group === 'Storage'; });
+    if (stored.length) kids.push(h('h3', null, 'Stored spares'));
+    stored.forEach(function (p) {
+      var n = itemsIn(p.name).length;
+      kids.push(sheetBtn(p.name + ' (' + (n ? n + (n === 1 ? ' unit' : ' units') : 'No units yet') + ')', '#/b/' + enc(p.name)));
+    });
+    openSheet('More', kids);
   }
 
   // All places as {name, group}. Older saved data (a plain buildings list) and units whose place is missing from the list count as Buildings.
@@ -338,7 +415,19 @@
   function isStorage(name) { return groupOf(name) === 'Storage'; }
   function itemsIn(b) { return S.items.filter(function (i) { return i.building === b; }); }
 
-  // Search: one query shared by the home and place screens, cleared on every navigation. Every word must match somewhere on the unit.
+  // Walk order: the Home tiles follow the order set in Settings (saved on this phone only). Storage is never
+  // walked and stays A to Z. Places not in the saved order (new ones) come after it, A to Z. No saved order = A to Z.
+  function walkPlaces() {
+    var saved = S.walk || [];
+    function rank(p) { var i = saved.indexOf(p.name); return i < 0 || p.group === 'Storage' ? saved.length : i; }
+    var list = placeList(); // already A to Z, and sort keeps that for equal ranks
+    var out = [];
+    groupNames(list).forEach(function (g) {
+      out = out.concat(list.filter(function (p) { return p.group === g; }).sort(function (a, b) { return rank(a) - rank(b); }));
+    });
+    return out;
+  }
+  // Search: one query, cleared on every navigation. Every word must match somewhere on the unit.
   var searchQ = '';
   function matchUnit(it, q) {
     var hay = [it.id, it.location, it.type, it.size, it.model, it.building, it.floor ? 'floor ' + it.floor : ''].join(' ').toLowerCase();
@@ -352,154 +441,174 @@
     sync();
     return h('div', { class: 'searchbar', role: 'search' }, inp, clr);
   }
-  function unitRow(it, dm, stor, showPlace, hideFloor) {
-    var r = dm[it.id], warns = unitWarnings(it);
-    var sub = [showPlace ? it.building : '', it.floor && !hideFloor ? 'Floor ' + it.floor : '', it.location, kindOf(it) === AED ? (it.model || 'AED') : [it.type, it.size].filter(Boolean).join(' ')].filter(Boolean).join(' - ');
-    var ucol = h('span', { class: 'ucol' }, h('strong', { class: 'uid' }, it.id), sub ? h('span', { class: 'usub' }, sub) : null);
-    warns.forEach(function (w) { ucol.appendChild(h('small', { class: 'uwarn' + (w.over ? ' over' : '') }, '⚠︎ ' + w.text)); });
-    return h('button', { class: 'btn', type: 'button', onclick: function () { navTo('#/u/' + enc(it.id)); } },
-      ucol,
-      (stor && !r) ? null : h('span', { class: 'status ' + (r === 'PASS' ? 'pass' : r === 'FAIL' ? 'fail' : '') }, r === 'PASS' ? 'PASS' : r === 'FAIL' ? 'FAIL' : 'not done'));
+  // Short date warnings for a list row. The unit screen spells them out in full.
+  function flags(it) {
+    var out = [];
+    if (kindOf(it) === AED) {
+      var dates = isPack(it) ? [['Pack', it.padExpires]] : [['Pads', it.padExpires], ['Battery', it.batteryExpires]];
+      dates.concat([['Ped pads', it.pedPadsExpires]]).forEach(function (p) {
+        var d = daysUntil(p[1]);
+        if (d !== null && d <= WARN_DAYS) out.push({ over: d < 0, text: p[0] + (d < 0 ? ' expired' : ' due') });
+      });
+    }
+    var a = annualInfo(it);
+    if (a) out.push({ over: a.over, text: a.over ? 'Annual overdue' : 'Annual due' });
+    return out;
+  }
+  function tag(result) { return h('span', { class: 'status ' + (result === 'PASS' ? 'pass' : 'fail') }, result); }
+  function unitRow(it, dm, where) {
+    var r = dm[it.id], fl = flags(it), box = fl.length ? h('span', { class: 'flags' }) : null;
+    fl.forEach(function (f) { box.appendChild(h('span', { class: 'flag' + (f.over ? ' over' : '') }, '\u26A0\uFE0E ' + f.text)); });
+    return h('button', { class: 'row', type: 'button', onclick: function () { navTo('#/u/' + enc(it.id)); } },
+      h('strong', { class: 'uid' }, it.id), h('span', { class: 'where' }, where, box), r ? tag(r) : null);
   }
   function noMatch() { return h('div', { class: 'empty', role: 'status' }, h('strong', null, 'No units match'), h('span', null, 'Try fewer letters, or clear the search.')); }
 
-  // A section you can fold shut: one big button (chevron, name, tail text) over a body. open state is saved by onToggle.
-  function section(name, tail, open, body, onToggle) {
-    var chev = h('span', { class: 'chev2', 'aria-hidden': 'true' });
-    var btn = h('button', { class: 'sec-btn', type: 'button' }, chev, h('span', { class: 'sec-name' }, h('strong', null, name), tail));
-    function paint() { chev.textContent = open ? '▾' : '▸'; btn.setAttribute('aria-expanded', open ? 'true' : 'false'); body.hidden = !open; }
-    btn.addEventListener('click', function () { open = !open; paint(); onToggle(open); });
-    paint();
-    return h('div', { class: 'sec' }, h('h2', { class: 'sec-h' }, btn), body);
-  }
+  function monthName() { return new Date().toLocaleString('en-US', { month: 'long' }); }
+  function progressBar(done, total) { return h('div', { class: 'bar', 'aria-hidden': 'true' }, h('span', { style: 'width:' + (total ? Math.round(100 * done / total) : 0) + '%' })); }
 
-  // Home: one compact line per place (name, count, thin progress bar).
-  function placeCard(p, dm) {
-    var b = p.name, its = itemsIn(b);
-    var go = function () { navTo('#/b/' + enc(b)); };
-    var chev = h('span', { class: 'chev', 'aria-hidden': 'true' }, '›');
-    if (p.group === 'Storage') {
-      return h('button', { class: 'bcard compact', type: 'button', onclick: go },
-        h('span', { class: 'brow' }, h('span', { class: 'bname' }, b), h('span', { class: 'count' }, its.length + (its.length === 1 ? ' unit' : ' units') + ' stored'), chev));
-    }
-    var done = its.filter(function (i) { return dm[i.id]; }).length;
-    var pct = its.length ? Math.round(100 * done / its.length) : 0, all = its.length && done === its.length;
-    return h('button', { class: 'bcard compact', type: 'button', onclick: go },
-      h('span', { class: 'brow' }, h('span', { class: 'bname' }, b), all ? h('span', { class: 'tag ok' }, '✓ All done') : h('span', { class: 'count' }, done + ' of ' + its.length + ' done'), chev),
-      h('span', { class: 'bar', 'aria-hidden': 'true' }, h('span', { style: 'width:' + pct + '%' })));
+  // Home: one tile per place with how many are left. Storage is not part of the walk, so it sits under "...".
+  function placeTile(p, dm) {
+    var its = itemsIn(p.name);
+    var left = its.filter(function (i) { return !dm[i.id]; }).length;
+    var fails = its.filter(function (i) { return dm[i.id] === 'FAIL'; }).length;
+    var finished = its.length && !left;
+    return h('button', { class: 'tile' + (finished ? ' done' : ''), type: 'button', onclick: function () { navTo('#/b/' + enc(p.name)); } },
+      h('strong', null, p.name),
+      fails ? h('span', { class: 'failtag' }, fails + (fails === 1 ? ' fail' : ' fails')) : null,
+      !its.length ? h('span', { class: 'left' }, 'No units yet')
+        : finished ? h('span', { class: 'left' }, '\u2713 Done')
+        : h('span', { class: 'left' }, h('em', null, left), ' left'));
   }
-
   function viewHome() {
-    setHead('Pick a place', null);
+    setHead(monthName(), null, homeMenu);
     var dm = doneMap(), root = h('div');
     if (!connected()) root.appendChild(h('div', { class: 'note' }, 'Sync is not set up yet. You can still check and add units; they wait on this phone. Set it up in Settings.'));
-    var list = placeList();
-    var body = h('div'), results = h('div', { 'aria-live': 'polite' });
-    function fill() {
-      var q = searchQ;
-      body.hidden = !!q; results.replaceChildren();
-      if (!q) return;
-      var hits = S.items.filter(function (i) { return matchUnit(i, q); }).sort(function (a, c) { return byLabel(a.building, c.building) || byNum(a.id, c.id); });
-      if (!hits.length) results.appendChild(noMatch());
-      else { results.appendChild(h('div', { class: 'count big-count' }, hits.length + (hits.length === 1 ? ' unit' : ' units') + ' found')); hits.forEach(function (i) { results.appendChild(unitRow(i, dm, isStorage(i.building), true)); }); }
-    }
-    root.appendChild(searchBox('Search units (number, location, type)', fill));
-    root.appendChild(results);
-    root.appendChild(body);
-    var top = root; root = body; // the rest of the screen hides while a search is showing
-    // One tap back to the place you were walking.
-    var last = uiState().last, lastPlace = last && list.filter(function (p) { return p.name === last && p.group !== 'Storage'; })[0];
-    if (lastPlace) {
-      var lits = itemsIn(last), lleft = lits.length - lits.filter(function (i) { return dm[i.id]; }).length;
-      if (lleft > 0) root.appendChild(h('button', { class: 'btn primary', type: 'button', style: 'margin:0 0 6px', onclick: function () { navTo('#/b/' + enc(last)); } }, 'Continue in ' + last + ' (' + lleft + ' left)'));
+    var list = walkPlaces().filter(function (p) { return p.group !== 'Storage'; });
+    var walked = S.items.filter(function (i) { return !isStorage(i.building); });
+    var done = walked.filter(function (i) { return dm[i.id]; }).length;
+    if (walked.length) {
+      root.appendChild(h('div', { class: 'total' }, done + ' of ' + walked.length + ' done'));
+      root.appendChild(progressBar(done, walked.length));
+      if (done === walked.length) root.appendChild(h('div', { class: 'alldone', role: 'status' }, '\u2713 All ' + monthName() + ' checks are done.'));
     }
     if (!list.length) root.appendChild(h('div', { class: 'empty' }, h('strong', null, 'No places yet'), h('span', null, 'Open Settings, then tap Sync now to load your places from the Sheet.')));
     groupNames(list).forEach(function (g) {
-      var inG = list.filter(function (p) { return p.group === g; }), gb = h('div'), tot = 0, dn = 0, units = 0;
-      inG.forEach(function (p) {
-        var its = itemsIn(p.name); units += its.length;
-        if (g !== 'Storage') { tot += its.length; dn += its.filter(function (i) { return dm[i.id]; }).length; }
-        gb.appendChild(placeCard(p, dm));
-      });
-      var tail = g === 'Storage' ? ' - ' + units + (units === 1 ? ' unit' : ' units') : (tot ? ' - ' + dn + ' of ' + tot + ' done' : ' - no units yet');
-      root.appendChild(section(g, tail, isOpen('home', g, true), gb, function (v) { setOpen('home', g, v); }));
+      if (g !== 'Buildings') root.appendChild(h('h2', { class: 'grp' }, g));
+      var grid = h('div', { class: 'tiles' });
+      list.filter(function (p) { return p.group === g; }).forEach(function (p) { grid.appendChild(placeTile(p, dm)); });
+      root.appendChild(grid);
     });
-    root.appendChild(h('button', { class: 'btn primary', type: 'button', onclick: function () { navTo('#/add'); } }, 'Add extinguisher or AED'));
-    root.appendChild(h('button', { class: 'btn', type: 'button', style: 'justify-content:center', onclick: function () { navTo('#/place'); } }, 'Add a place'));
-    root.appendChild(h('button', { class: 'btn quiet', type: 'button', onclick: function () { navTo('#/settings'); } }, 'Settings'));
-    fill();
-    main.replaceChildren(top);
+    main.replaceChildren(root);
   }
 
-  // Place screen: filter (All / Not done / Fails), floors you can fold, finished units tucked into one group at the bottom.
-  var viewFilter = {}; // place name -> 'all' | 'notdone' | 'fails'; kept while the app stays open
+  function viewFind() {
+    setHead('Find a unit', HOME);
+    var dm = doneMap(), results = h('div', { 'aria-live': 'polite' });
+    function fill() {
+      results.replaceChildren();
+      var q = searchQ;
+      if (!q) return;
+      var hits = S.items.filter(function (i) { return matchUnit(i, q); }).sort(function (a, c) { return byLabel(a.building, c.building) || byNum(a.id, c.id); });
+      if (!hits.length) { results.appendChild(noMatch()); return; }
+      results.appendChild(h('div', { class: 'total' }, hits.length + (hits.length === 1 ? ' unit' : ' units') + ' found'));
+      hits.forEach(function (i) { results.appendChild(unitRow(i, dm, [i.building, i.floor ? 'Floor ' + i.floor : '', i.location].filter(Boolean).join(' - '))); });
+    }
+    main.replaceChildren(h('div', null, searchBox('Number or place', fill), results));
+    fill();
+  }
+
+  // Place screen: only what is left shows. Done, Fails and Find sit at the bottom so a wrong result can be fixed.
+  var viewFilter = {}; // place name -> 'all' | 'notdone' | 'fails' | 'done'; kept while the app stays open
+  var findOpen = {}; // place name -> true while its Find panel is open
   var FILTERS = [['all', 'All'], ['notdone', 'Not done'], ['fails', 'Fails']];
-  function filterFor(b, left) {
+  function filterFor(b, left, done, fails) {
     var f = viewFilter[b];
+    if (f === 'done' && (!done || !left)) f = '';
+    if (f === 'fails' && !fails && !findOpen[b]) f = '';
     if (!f || (f === 'notdone' && !left)) f = left ? 'notdone' : 'all';
     return f;
   }
+  function buildingMenu(b) { openSheet(b, [sheetBtn('Add a unit here', '#/add/' + enc(b))]); }
   function viewBuilding(b) {
-    setHead(b, HOME);
+    setHead(b, HOME, function () { buildingMenu(b); });
     var dm = doneMap(), its = itemsIn(b).sort(byWalk);
     var done = its.filter(function (i) { return dm[i.id]; }).length, left = its.length - done;
     var fails = its.filter(function (i) { return dm[i.id] === 'FAIL'; }).length;
-    var root = h('div');
+    var root = h('div', { class: 'screen' });
     var stor = isStorage(b);
-    if (stor) root.appendChild(h('div', { class: 'count big-count' }, its.length + (its.length === 1 ? ' unit' : ' units') + ' stored. Checking these is optional.'));
-    else {
-      root.appendChild(h('div', { class: 'count big-count', 'aria-live': 'polite' }, done + ' of ' + its.length + ' done'));
-      root.appendChild(h('div', { class: 'bar', 'aria-hidden': 'true' }, h('span', { style: 'width:' + (its.length ? Math.round(100 * done / its.length) : 0) + '%' })));
+    var filter = stor ? 'all' : filterFor(b, left, done, fails);
+    if (stor && its.length) root.appendChild(h('div', { class: 'total' }, its.length + (its.length === 1 ? ' unit' : ' units') + ' stored. Checking these is optional.'));
+    else if (its.length) {
+      root.appendChild(h('div', { class: 'total', 'aria-live': 'polite' }, left ? left + ' left' : '\u2713 Done'));
+      root.appendChild(progressBar(done, its.length));
     }
-    if (!its.length) root.appendChild(h('div', { class: 'empty' }, h('strong', null, 'Nothing here yet'), h('span', null, stor ? 'Move a unit here from its own screen, or tap Add at the bottom.' : 'Tap Add at the bottom to enter the first extinguisher or AED.')));
-    var list = h('div', { 'aria-live': 'polite' }), fbar = null, fbtns = [];
-    function paintFilters() {
-      var cur = filterFor(b, left), n = { all: its.length, notdone: left, fails: fails };
-      fbtns.forEach(function (bt) { var on = bt.dataset.f === cur; bt.setAttribute('aria-pressed', on ? 'true' : 'false'); bt.replaceChildren((on ? '✓ ' : '') + bt.dataset.l + ' ', h('small', { class: 'seg-n' }, n[bt.dataset.f])); });
+    if (!its.length) {
+      root.appendChild(h('div', { class: 'empty' }, h('strong', null, 'No units yet'), h('span', null, stor ? 'Move a unit here from its own screen, or add one.' : 'Add the first extinguisher or AED.')));
+      root.appendChild(h('button', { class: 'btn primary', type: 'button', onclick: function () { navTo('#/add/' + enc(b)); } }, 'Add a unit'));
     }
-    function row(it, hideFloor) { return unitRow(it, dm, stor, false, hideFloor); }
+    var list = h('div', { 'aria-live': 'polite' }), fbar = null;
+    var floors = its.map(function (i) { return i.floor || ''; }).filter(function (f, n, all) { return all.indexOf(f) === n; });
     function fill() {
       list.replaceChildren();
-      var q = searchQ, f = stor ? 'all' : filterFor(b, left);
+      var q = searchQ;
       if (fbar) fbar.hidden = !!q; // a search looks through the whole place, so the filter steps aside
-      var shown = its;
-      if (q) shown = its.filter(function (i) { return matchUnit(i, q); });
-      else if (f === 'notdone') shown = its.filter(function (i) { return !dm[i.id]; });
-      else if (f === 'fails') shown = its.filter(function (i) { return dm[i.id] === 'FAIL'; });
-      if (its.length && !shown.length) {
-        list.appendChild(q ? noMatch() : h('div', { class: 'empty', role: 'status' }, h('strong', null, f === 'fails' ? 'No fails this month' : 'Nothing left to check here'), h('span', null, 'Tap All to see every unit.')));
-      }
-      var anyFloor = its.some(function (i) { return i.floor; });
-      if (!anyFloor || (f === 'fails' && !q)) shown.forEach(function (it) { list.appendChild(row(it)); });
-      else {
-        var keys = [], by = {};
-        shown.forEach(function (i) { var k = i.floor || ''; if (!by[k]) { by[k] = []; keys.push(k); } by[k].push(i); });
-        keys.forEach(function (k) {
-          var all = its.filter(function (i) { return (i.floor || '') === k; }), dn = all.filter(function (i) { return dm[i.id]; }).length;
-          var fb = h('div'); by[k].forEach(function (it) { fb.appendChild(row(it, true)); }); // the floor heading says the floor
-          list.appendChild(section(k ? 'Floor ' + k : 'No floor set', stor ? ' - ' + all.length + (all.length === 1 ? ' unit' : ' units') : ' - ' + dn + ' of ' + all.length + ' done', q ? true : isOpen(b, 'f:' + k, stor || all.length - dn > 0), fb, function (v) { if (!q) setOpen(b, 'f:' + k, v); }));
-        });
-      }
-      if (!q && !stor && f === 'notdone' && done) {
-        var db = h('div'); its.filter(function (i) { return dm[i.id]; }).forEach(function (it) { db.appendChild(row(it)); });
-        list.appendChild(section('Done this month', ' (' + done + ')', isOpen(b, 'done', false), db, function (v) { setOpen(b, 'done', v); }));
-      }
-    }
-    if (its.length) root.appendChild(searchBox('Search this place', fill));
-    if (its.length && !stor) {
-      fbar = h('div', { class: 'floors seg', role: 'group', 'aria-label': 'Show which units' });
-      FILTERS.forEach(function (f) {
-        var bt = h('button', { class: 'floor-btn', type: 'button', 'data-f': f[0], 'data-l': f[1], onclick: function () {
-          viewFilter[b] = f[0]; paintFilters(); fill();
-        } });
-        fbtns.push(bt); fbar.appendChild(bt);
+      var shown = its.filter(function (i) {
+        if (q) return matchUnit(i, q);
+        return filter === 'all' ? true : filter === 'notdone' ? !dm[i.id] : filter === 'done' ? !!dm[i.id] : dm[i.id] === 'FAIL';
       });
-      root.appendChild(fbar); paintFilters();
+      if (its.length && !shown.length) {
+        list.appendChild(q ? noMatch() : h('div', { class: 'empty', role: 'status' }, h('strong', null, filter === 'fails' ? 'No fails this month' : 'Nothing left to check here')));
+      }
+      var flat = floors.length < 2 || (filter === 'fails' && !q);
+      function row(i) { return unitRow(i, dm, [flat && floors.length > 1 && i.floor ? 'Floor ' + i.floor : '', i.location].filter(Boolean).join(' - ')); }
+      if (flat) { shown.forEach(function (i) { list.appendChild(row(i)); }); return; }
+      floors.forEach(function (k) {
+        var on = shown.filter(function (i) { return (i.floor || '') === k; });
+        if (!on.length) return;
+        var body = h('div'); on.forEach(function (i) { body.appendChild(row(i)); });
+        list.appendChild(floorSection(k ? 'Floor ' + k : 'No floor set', q ? true : isOpen(b, 'f:' + k, true), body, function (v) { if (!q) setOpen(b, 'f:' + k, v); }));
+      });
+    }
+    function toolBtn(label, attr, on, onclick) {
+      var bt = h('button', { class: 'tool', type: 'button', onclick: onclick }, label);
+      bt.setAttribute(attr, on ? 'true' : 'false');
+      return bt;
+    }
+    if (its.length && findOpen[b]) {
+      var box = h('div', { class: 'findbox' }, searchBox('Number or place', fill));
+      if (!stor) {
+        fbar = h('div', { class: 'seg', role: 'group', 'aria-label': 'Show which units' });
+        FILTERS.forEach(function (f) { fbar.appendChild(toolBtn(f[1], 'aria-pressed', filter === f[0], function () { viewFilter[b] = f[0]; rerender(); })); });
+        box.appendChild(fbar);
+      }
+      root.appendChild(box);
     }
     root.appendChild(list);
     fill();
-    root.appendChild(h('button', { class: 'btn primary', type: 'button', onclick: function () { navTo('#/add/' + enc(b)); } }, 'Add to ' + b));
+    if (its.length) {
+      var tools = h('div', { class: 'tools' });
+      function toggle(f) { viewFilter[b] = filter === f ? 'notdone' : f; searchQ = ''; rerender(); }
+      if (!stor && done && left) tools.appendChild(toolBtn('Done (' + done + ')', 'aria-pressed', filter === 'done', function () { toggle('done'); }));
+      if (!stor && fails) tools.appendChild(toolBtn('Fails (' + fails + ')', 'aria-pressed', filter === 'fails', function () { toggle('fails'); }));
+      tools.appendChild(toolBtn('Find', 'aria-expanded', !!findOpen[b], function () {
+        findOpen[b] = !findOpen[b];
+        if (!findOpen[b]) { searchQ = ''; viewFilter[b] = 'notdone'; }
+        rerender();
+      }));
+      root.appendChild(tools);
+    }
     main.replaceChildren(root);
+  }
+
+  // A floor you can fold shut. Open or shut is remembered per place.
+  function floorSection(name, open, body, onToggle) {
+    var chev = h('span', { 'aria-hidden': 'true' });
+    var btn = h('button', { class: 'floor', type: 'button' }, chev, name);
+    function paint() { chev.textContent = open ? '\u25BE' : '\u25B8'; btn.setAttribute('aria-expanded', open ? 'true' : 'false'); body.hidden = !open; }
+    btn.addEventListener('click', function () { open = !open; paint(); onToggle(open); });
+    paint();
+    return h('div', null, btn, body);
   }
 
   // The next unit still to check in the same place: same floor first, then the following floors, by number. Never the unit passed in.
@@ -520,26 +629,29 @@
   }
   // After PASS/FAIL is saved: show the next unit to check, or the "All done" screen. Stored spares just go back to their list.
   function afterCheck(it, result) {
-    uiState().last = it.building; save();
-    toast(it.id + ' ' + result + ' saved');
-    if (isStorage(it.building)) { navTo('#/b/' + enc(it.building)); return; }
-    var nx = nextToCheck(it);
-    navTo(nx ? '#/u/' + enc(nx.id) : '#/done/' + enc(it.building));
+    if (isStorage(it.building)) navTo('#/b/' + enc(it.building));
+    else {
+      var nx = nextToCheck(it);
+      navTo(nx ? '#/u/' + enc(nx.id) : '#/done/' + enc(it.building));
+    }
+    savedPill(it, result);
   }
 
   function viewDone(b) {
     var its = itemsIn(b), dm = doneMap();
     var left = its.filter(function (i) { return !dm[i.id]; }).length;
     if (left && !isStorage(b)) { navTo('#/b/' + enc(b)); return; } // still units to check: back to the list
-    setHead('All done', HOME);
+    setHead(b, HOME);
     var failed = its.filter(function (i) { return dm[i.id] === 'FAIL'; });
-    var root = h('div');
-    root.appendChild(h('div', { class: 'card', role: 'status' },
-      h('h2', null, '✓ All done in ' + b),
-      h('div', null, its.length + ' of ' + its.length + ' checked this month.'),
-      h('div', null, failed.length ? failed.length + ' failed: ' + failed.map(function (i) { return i.id; }).join(', ') : 'No fails.')));
-    root.appendChild(h('button', { class: 'btn primary', type: 'button', onclick: navHome }, 'Back to places'));
-    root.appendChild(h('button', { class: 'btn', type: 'button', style: 'justify-content:center', onclick: function () { navTo('#/b/' + enc(b)); } }, 'Stay here'));
+    var warned = its.filter(function (i) { return unitWarnings(i).length; }).length;
+    var root = h('div', { class: 'screen' });
+    root.appendChild(h('div', { class: 'donebox', role: 'status' },
+      h('div', { class: 'done-mark', 'aria-hidden': 'true' }, '\u2713'),
+      h('h2', null, b + ' is done'),
+      h('p', null, failed.length ? 'Failed: ' + failed.map(function (i) { return i.id; }).join(', ') : 'No fails'),
+      warned ? h('p', { class: 'muted' }, warned + (warned === 1 ? ' date warning' : ' date warnings') + ' to watch.') : null));
+    root.appendChild(h('button', { class: 'btn primary', type: 'button', onclick: function () { if (!tooSoon()) navHome(); } }, groupOf(b) === 'Buildings' ? 'Buildings' : 'Home'));
+    root.appendChild(h('button', { class: 'btn quiet', type: 'button', onclick: function () { if (!tooSoon()) navTo('#/b/' + enc(b)); } }, 'Stay here'));
     main.replaceChildren(root);
   }
 
@@ -552,57 +664,70 @@
     var now = new Date(), d = todayStr(now), t = timeStr(now);
     var row = { date: d, time: t, itemId: it.id, building: it.building, location: it.location, result: result,
       failReason: reason || '', photoName: photoName || '', checkedBy: S.settings.name || '', note: note || '', kind: kindOf(it) };
-    S.checks.push({ id: it.id, result: result, date: d });
-    enqueue('check', row);
+    release(); // only the newest check can be undone
+    var qid = uid();
+    held = { qid: qid, id: it.id };
+    lockUntil = Date.now() + GUARD_MS;
+    S.checks.push({ id: it.id, result: result, date: d, qid: qid });
+    S.queue.push({ qid: qid, kind: 'check', row: row });
+    save(); renderBadge(); flush(); // sends anything ahead of it; this one waits out the Undo window
   }
 
+  var detailsOpen = false; // the unit screen's Details panel, shut on every new screen
   function viewUnit(id) {
     var it = findItem(id);
     if (!it) { navTo(HOME); return; }
     var kind = kindOf(it);
-    setHead(it.id, parentOf('#/u/' + enc(it.id)));
+    setHead(it.building, parentOf('#/u/' + enc(it.id)));
     if (!failDraft || failDraft.id !== id) failDraft = null;
-    var root = h('div'), dm = doneMap();
-    var detail = kind === AED
-      ? [it.model && ('Model: ' + it.model)].concat(isPack(it) ? ['Pack expires ' + it.padExpires] : [it.padExpires && ('Pads expire: ' + it.padExpires), it.batteryExpires && ('Battery expires: ' + it.batteryExpires)], [it.pedPadsExpires && ('Pediatric pads expire: ' + it.pedPadsExpires)])
-      : [[it.type, it.size].filter(Boolean).join(' '), it.lastAnnual && ('Last annual: ' + it.lastAnnual)];
-    var card = h('div', { class: 'card' }, h('h2', null, it.location || '(no location)'), h('div', { class: 'muted' }, it.building));
-    detail.filter(Boolean).forEach(function (d) { card.appendChild(h('div', null, d)); });
-    if (it.floor) card.insertBefore(h('div', null, 'Floor ' + it.floor), card.children[2] || null);
-    if (dm[it.id]) card.appendChild(h('div', { class: 'muted' }, 'This month: ' + dm[it.id]));
-    var stor = isStorage(it.building), nextU = stor ? null : nextToCheck(it), prevU = stor ? null : prevUnit(it);
-    if (!stor) {
-      var leftN = itemsIn(it.building).filter(function (u) { return !dm[u.id]; }).length;
-      card.appendChild(h('div', { class: 'muted' }, leftN + (leftN === 1 ? ' unit' : ' units') + ' left to check in ' + it.building));
-    }
-    root.appendChild(card);
-    expiryWarnings(it).forEach(function (w) { root.appendChild(h('div', { class: 'note', role: 'alert' }, '\u26A0\uFE0E Warning: ' + w)); });
+    var root = h('div', { class: 'screen' }), dm = doneMap();
+    // The wrong-unit check: number, location, floor and warnings stay big. PASS saves on one tap.
+    var head = h('div', { class: 'unit' }, h('h2', null, it.id), h('div', { class: 'loc' }, it.location || '(no location)'));
+    if (it.floor) head.appendChild(h('div', { class: 'fl' }, 'Floor ' + it.floor));
+    var warns = expiryWarnings(it).map(function (w) { return { over: /expired/.test(w), text: w }; });
     var an = annualInfo(it);
-    if (an) root.appendChild(h('div', { class: 'note', role: 'alert' }, '\u26A0\uFE0E Warning: ' + an.text));
-    root.appendChild(h('p', { class: 'muted' }, PASS_TEXT[kind]));
+    if (an) warns.push(an);
+    warns.forEach(function (w) { head.appendChild(h('div', { class: 'warn' + (w.over ? ' over' : ''), role: 'alert' }, '\u26A0\uFE0E Warning: ' + w.text)); });
+    if (dm[it.id]) head.appendChild(h('div', { class: 'month' }, 'This month: ', tag(dm[it.id])));
+    root.appendChild(head);
 
     if (!failDraft) {
-      var noteIn = h('input', { id: 'note', type: 'text', autocomplete: 'off' });
-      root.appendChild(h('label', { for: 'note' }, 'Note (optional)'));
-      root.appendChild(noteIn);
-      root.appendChild(h('div', { class: 'big-row' },
-        h('button', { class: 'big pass', type: 'button', onclick: function () {
-          recordCheck(it, 'PASS', '', '', noteIn.value.trim());
-          afterCheck(it, 'PASS');
-        } }, '✓ PASS'),
-        h('button', { class: 'big fail', type: 'button', onclick: function () {
-          failDraft = { id: id, chips: [], photoName: '', photoBlob: null, note: noteIn.value.trim() }; viewUnit(id);
-        } }, '✕ FAIL')));
-      if (prevU || nextU) {
-        // Walk buttons: Prev goes back one unit, Skip jumps to the next unit that still needs a check, without saving this one.
-        var walk = h('div', { class: 'nav-row' });
-        walk.appendChild(prevU ? h('button', { class: 'btn', type: 'button', onclick: function () { navTo('#/u/' + enc(prevU.id)); } }, h('span', null, '‹ Prev', h('small', null, prevU.id))) : h('span'));
-        walk.appendChild(nextU ? h('button', { class: 'btn', type: 'button', onclick: function () { navTo('#/u/' + enc(nextU.id)); } }, h('span', null, 'Skip ›', h('small', null, nextU.id))) : h('span'));
-        root.appendChild(walk);
+      var stor = isStorage(it.building), nextU = stor ? null : nextToCheck(it), prevU = stor ? null : prevUnit(it);
+      var bottom = h('div', { class: 'bottom' });
+      var detail = kind === AED
+        ? [it.model && ('Model: ' + it.model)].concat(isPack(it) ? ['Pack expires ' + it.padExpires] : [it.padExpires && ('Pads expire: ' + it.padExpires), it.batteryExpires && ('Battery expires: ' + it.batteryExpires)], [it.pedPadsExpires && ('Pediatric pads expire: ' + it.pedPadsExpires)])
+        : [[it.type, it.size].filter(Boolean).join(' '), it.lastAnnual && ('Last annual: ' + it.lastAnnual)];
+      var panel = h('div', { id: 'details', class: 'details' });
+      detail.filter(Boolean).forEach(function (d) { panel.appendChild(h('div', null, d)); });
+      if (!stor) {
+        var leftN = itemsIn(it.building).filter(function (u) { return !dm[u.id]; }).length;
+        panel.appendChild(h('div', null, leftN + (leftN === 1 ? ' unit' : ' units') + ' left to check in ' + it.building));
       }
-      root.appendChild(h('button', { class: 'btn', type: 'button', style: 'justify-content:center;margin-top:6px', onclick: function () { navTo('#/move/' + enc(id)); } }, 'Move'));
+      panel.appendChild(h('p', { id: 'passtext' }, PASS_TEXT[kind]));
+      panel.appendChild(h('button', { class: 'link', type: 'button', onclick: function () { navTo('#/move/' + enc(id)); } }, 'Move this unit'));
+      panel.hidden = !detailsOpen;
+      var more = h('button', { class: 'link', type: 'button', 'aria-expanded': detailsOpen ? 'true' : 'false', 'aria-controls': 'details', onclick: function () {
+        detailsOpen = !detailsOpen; panel.hidden = !detailsOpen; more.setAttribute('aria-expanded', detailsOpen ? 'true' : 'false');
+      } }, 'Details');
+      var walk = function (label, unit, aria) {
+        return unit ? h('button', { class: 'link', type: 'button', 'aria-label': aria + unit.id, onclick: function () { navTo('#/u/' + enc(unit.id)); } }, label) : h('span', { class: 'gap' });
+      };
+      bottom.appendChild(panel);
+      // Prev goes back one unit; Skip jumps to the next unit that still needs a check, without saving this one.
+      bottom.appendChild(h('div', { class: 'link-row' }, walk('\u2039 Prev', prevU, 'Previous unit, '), more, walk('Skip \u203A', nextU, 'Skip to ')));
+      bottom.appendChild(h('div', { class: 'big-row' },
+        h('button', { class: 'big pass', type: 'button', onclick: function () {
+          if (tooSoon()) return;
+          recordCheck(it, 'PASS');
+          afterCheck(it, 'PASS');
+        } }, h('span', { 'aria-hidden': 'true' }, '\u2713'), ' PASS'),
+        h('button', { class: 'big fail', type: 'button', onclick: function () {
+          if (tooSoon()) return;
+          failDraft = { id: id, chips: [], photoName: '', photoBlob: null, note: '' }; viewUnit(id);
+        } }, h('span', { 'aria-hidden': 'true' }, '\u2715'), ' FAIL')));
+      root.appendChild(bottom);
     } else {
-      root.appendChild(h('h2', null, 'Why did it fail?'));
+      root.appendChild(h('h2', null, 'What\'s wrong?'));
       var chips = h('div', { class: 'chips', role: 'group', 'aria-label': 'Fail reasons' });
       CHIPS[kind].forEach(function (c) {
         var on = failDraft.chips.indexOf(c) >= 0;
@@ -630,15 +755,18 @@
         root.appendChild(h('div', { class: 'muted' }, 'Saved as ' + failDraft.photoName));
       }
       var noteIn2 = h('input', { id: 'note2', type: 'text', value: failDraft.note, autocomplete: 'off' });
-      root.appendChild(h('label', { for: 'note2' }, 'Note (optional)'));
+      noteIn2.addEventListener('input', function () { failDraft.note = noteIn2.value; });
+      root.appendChild(h('label', { for: 'note2' }, 'Short note (optional)'));
       root.appendChild(noteIn2);
-      root.appendChild(h('button', { class: 'btn primary', type: 'button', style: 'margin-top:14px;min-height:64px', onclick: function () {
+      root.appendChild(h('button', { class: 'btn primary save-fail', type: 'button', onclick: function () {
+        if (tooSoon() || failDraft.saving) return;
         if (!failDraft.chips.length) { toast('Tap at least one reason'); return; }
         var d = failDraft, go = function () {
           recordCheck(it, 'FAIL', d.chips.join('; '), d.photoName, noteIn2.value.trim());
           failDraft = null;
           afterCheck(it, 'FAIL');
         };
+        d.saving = true; // saving the photo takes a moment: a second tap must not save the check twice
         if (d.photoBlob) photoPut(d.photoName, d.photoBlob).then(go, function () { d.photoName = ''; toast('Photo not saved, check saved without it'); go(); });
         else go();
       } }, 'Save FAIL'));
@@ -816,6 +944,37 @@
     main.replaceChildren(root);
   }
 
+  // Up/Down buttons per place, within its group. Saves on every tap and redraws only itself, so half-typed settings stay.
+  function walkEditor() {
+    var box = h('div');
+    function move(name, step) {
+      var order = walkPlaces().filter(function (p) { return p.group !== 'Storage'; }).map(function (p) { return p.name; });
+      var i = order.indexOf(name), k = i + step, t = order[k];
+      order[k] = name; order[i] = t; S.walk = order; save(); paint();
+      var same = box.querySelector('[data-move="' + step + '"][data-place="' + CSS.escape(name) + '"]');
+      (same.disabled ? box.querySelector('[data-place="' + CSS.escape(name) + '"]:not([disabled])') : same).focus();
+    }
+    function paint() {
+      var list = walkPlaces().filter(function (p) { return p.group !== 'Storage'; });
+      box.replaceChildren();
+      if (list.length < 2) return;
+      box.appendChild(h('h2', null, 'Walk order'));
+      box.appendChild(h('p', { class: 'muted' }, 'The order of the places on Home. Saved on this phone.'));
+      groupNames(list).forEach(function (g) {
+        var inG = list.filter(function (p) { return p.group === g; });
+        box.appendChild(h('div', { class: 'lbl' }, g));
+        inG.forEach(function (p, n) {
+          function arrow(step, sign, word, off) {
+            return h('button', { class: 'move-btn', type: 'button', 'data-move': String(step), 'data-place': p.name, 'aria-label': 'Move ' + p.name + ' ' + word, disabled: off, onclick: function () { move(p.name, step); } }, sign);
+          }
+          box.appendChild(h('div', { class: 'walk-row' }, h('span', { class: 'walk-name' }, p.name), arrow(-1, '↑', 'up', n === 0), arrow(1, '↓', 'down', n === inG.length - 1)));
+        });
+      });
+    }
+    paint();
+    return box;
+  }
+
   function viewSettings() {
     setHead('Settings', HOME);
     var root = h('div');
@@ -828,6 +987,7 @@
     root.appendChild(h('label', { for: 's-tok' }, 'Passcode')); root.appendChild(tok);
     root.appendChild(h('label', { for: 's-name' }, 'Checked by (your name)')); root.appendChild(nm);
     root.appendChild(h('button', { class: 'btn primary', type: 'button', style: 'margin-top:14px', onclick: function () {
+      endWindow(); // syncAll below does the sending, then pulls
       S.settings = { url: url.value.trim(), token: tok.value.trim(), name: nm.value.trim() }; save();
       status.textContent = 'Saved. Syncing...'; renderBadge();
       syncAll().then(function () { viewSettings(); });
@@ -839,6 +999,7 @@
       S.problems.forEach(function (p) { root.appendChild(h('div', { class: 'card' }, p.kind + ' ' + (p.row.id || p.row.itemId || p.row.name) + ': ' + p.msg)); });
       root.appendChild(h('button', { class: 'btn', type: 'button', onclick: function () { S.problems = []; save(); renderBadge(); viewSettings(); } }, 'Clear this list'));
     }
+    root.appendChild(walkEditor());
     root.appendChild(h('p', { class: 'muted' }, 'Version ' + VERSION));
     main.replaceChildren(root);
   }
@@ -851,6 +1012,7 @@
       case 'done': viewDone(arg); break;
       case 'u': viewUnit(arg); break;
       case 'add': viewAdd(arg); break;
+      case 'find': viewFind(); break;
       case 'place': viewAddPlace(); break;
       case 'move': viewMove(arg); break;
       case 'settings': viewSettings(); break;
@@ -868,7 +1030,9 @@
   window.addEventListener('popstate', onPop);
   window.addEventListener('hashchange', function () { route(); });
   window.addEventListener('online', syncAll);
-  document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'visible') syncAll(); });
+  // Leaving the app ends the Undo window: get the check out now rather than hoping the phone keeps us running.
+  window.addEventListener('pagehide', release);
+  document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'visible') syncAll(); else release(); });
   setInterval(function () { if (S.queue.length) flush(); }, 30000);
 
   // Test hook: lets the browser tests read state without poking at storage.
