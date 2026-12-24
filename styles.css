@@ -68,7 +68,7 @@ main { flex: 1 0 auto; display: flex; flex-direction: column; width: 100%; paddi
 .status { flex: none; display: inline-block; min-width: 58px; padding: 5px 8px; border-radius: 9px; color: #fff; text-align: center; font-size: .85rem; font-weight: 800; letter-spacing: .03em; }
 .status.pass { background: var(--pass); }
 .status.fail { background: var(--fail); }
-.tools { position: sticky; bottom: 0; display: flex; gap: 8px; margin-top: auto; padding: 10px 0 max(6px, env(safe-area-inset-bottom)); background: var(--bg); }
+.tools { position: sticky; bottom: 0; display: flex; flex-wrap: wrap; gap: 8px; margin-top: auto; padding: 10px 0 max(6px, env(safe-area-inset-bottom)); background: var(--bg); }
 .tool { flex: 1; min-height: 52px; padding: 0 6px; border: 2px solid var(--line); border-radius: 12px; background: var(--card); color: var(--ink); font: inherit; font-weight: 700; cursor: pointer; }
 .tool[aria-pressed="true"], .tool[aria-expanded="true"] { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
 .findbox { margin-bottom: 10px; }
@@ -107,6 +107,19 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 .chip { min-height: 56px; padding: 4px 8px; border: 2px solid var(--line); border-radius: 24px; background: var(--card); color: var(--ink); font: inherit; font-weight: 500; cursor: pointer; }
 .chip[aria-pressed="true"] { border-color: var(--fail); background: var(--fail); color: #fff; font-weight: 700; }
 .chip[aria-pressed="true"]::before { content: "\2713\00a0"; }
+
+/* building notes (nt-) */
+.btn.nt-open { justify-content: center; min-height: 56px; margin: 0; }
+.nt-warn { margin-bottom: 6px; font-size: .9rem; font-weight: 700; color: var(--muted); }
+.nt-box { display: block; min-height: 180px; line-height: 1.35; resize: vertical; }
+#nt-new { margin-bottom: 2px; }
+#nt-new + .btn { margin-bottom: 18px; }
+.nt-when { color: var(--muted); font-size: .9rem; font-weight: 700; }
+.nt-text { margin: 4px 0 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.nt-wait { margin-bottom: 8px; padding: 4px 8px; border-radius: 8px; background: var(--warn); color: #1c1c1c; font-size: .9rem; font-weight: 800; }
+.nt-acts { display: flex; gap: 8px; }
+.nt-edit { margin: 6px 0 0; }
+.nt-undo { justify-content: center; margin: 8px 0 0; }
 
 /* warnings: neutral card, full amber outline (no edge stripe), warning icon + words carry the meaning */
 .note { padding: 12px 14px; border: 2px solid var(--warnline); border-radius: 10px; background: var(--card); color: var(--ink); font-weight: 600; margin-bottom: 12px; }

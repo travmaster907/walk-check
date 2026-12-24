@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '1.6.0';
+  var VERSION = '1.7.0';
   var KEY = 'smc.v1';
   var EXT = 'Extinguisher', AED = 'AED';
   var WARN_DAYS = 60;
@@ -25,7 +25,7 @@
 
   // ---------- state ----------
   function defaults() {
-    return { items: [], buildings: [], places: [], checks: [], queue: [], problems: [], settings: { url: '', token: '', name: '' }, lastSync: null, lastError: '', ui: { open: {}, last: '' }, walk: [] };
+    return { items: [], buildings: [], places: [], checks: [], queue: [], problems: [], settings: { url: '', token: '', name: '' }, lastSync: null, lastError: '', ui: { open: {}, last: '' }, walk: [], notes: [], drafts: {}, edits: {}, noteBlock: '' };
   }
   function load() {
     try {
@@ -223,6 +223,7 @@
     var out = [];
     for (var i = 0; i < S.queue.length && out.length < 25; i++) {
       if (held && S.queue[i].qid === held.qid) break;
+      if (notesBlocked && S.queue[i].kind === 'note') continue;
       out.push(S.queue[i]);
     }
     return out;
@@ -234,18 +235,26 @@
       var batch = sendable();
       if (!batch.length) return Promise.resolve();
       return api('POST', { entries: batch.map(function (q) { return { qid: q.qid, kind: q.kind, row: q.row }; }) }).then(function (j) {
-        var done = {};
+        var done = {}, refused = '', took = false;
         (j.results || []).forEach(function (r) {
+          var q = batch.filter(function (b) { return b.qid === r.qid; })[0];
+          // A note leaves the queue only when the Sheet says it has it. Anything else (an older script answers
+          // "Unknown kind note") keeps it waiting instead of dropping it into the stuck list.
+          if (q && q.kind === 'note') {
+            if (/^(added|updated|duplicate)$/.test(r.status)) { done[r.qid] = true; took = true; }
+            else refused = /^Unknown kind/.test(r.message || '') ? 'old' : (r.message || 'Not saved');
+            return;
+          }
           done[r.qid] = true;
           if (r.status === 'conflict') {
-            var q = batch.filter(function (b) { return b.qid === r.qid; })[0];
             S.problems.push({ qid: r.qid, kind: q.kind, row: q.row, msg: r.message || 'Conflict' });
           }
         });
         S.queue = S.queue.filter(function (q) { return !done[q.qid]; });
         S.lastError = '';
+        if (refused) { notesBlocked = true; S.noteBlock = refused; } else if (took) S.noteBlock = '';
         save();
-        if (batch.every(function (b) { return done[b.qid]; })) return loop();
+        if (batch.every(function (b) { return done[b.qid] || (notesBlocked && b.kind === 'note'); })) return loop();
       });
     }
     return loop().catch(function (e) { S.lastError = e.message || 'Offline'; save(); })
@@ -260,6 +269,7 @@
       S.queue.forEach(function (q) { if (q.kind === 'item' && !ids[q.row.id]) items.push(q.row); });
       S.queue.forEach(function (q) { if (q.kind === 'move') items.forEach(function (i) { if (i.id === q.row.itemId) { i.building = q.row.toPlace; i.location = q.row.toLocation; i.floor = q.row.toFloor || ''; } }); });
       S.items = items;
+      if (j.notes) mergeNotes(j.notes);
       var places = (j.places && j.places.length) ? j.places.slice() : (j.buildings || []).map(function (n) { return { name: n, group: 'Buildings' }; });
       var have = {}; places.forEach(function (p) { have[p.name.toLowerCase()] = true; });
       S.queue.forEach(function (q) { if (q.kind === 'place' && !have[q.row.name.toLowerCase()]) places.push(q.row); });
@@ -271,7 +281,11 @@
       save(); softRender();
     }).catch(function (e) { S.lastError = e.message || 'Offline'; save(); renderBadge(); });
   }
-  function syncAll() { return flush().then(function () { if (!S.queue.length) return pull(); }); }
+  // A waiting note never stops the pull: notes do not change units, places or checks, and one could wait for days.
+  function syncAll() {
+    notesBlocked = false;
+    return flush().then(function () { if (!S.queue.some(function (q) { return q.kind !== 'note'; })) return pull(); });
+  }
 
   // ---------- badge ----------
   function renderBadge() {
@@ -294,12 +308,12 @@
   var failDraft = null; // {id, chips:[], photoName, photoBlob, note}
 
   // ---------- navigation ----------
-  // Screens form a tree: Home > Place > Unit (> Move), Home > Find, Home > Add, Home > Settings. Back always goes to the
+  // Screens form a tree: Home > Place > Unit (> Move), Home > Place > Notes, Home > Find, Home > Add, Home > Settings. Back always goes to the
   // logical parent. The browser history holds at most two of our entries, [Home, current screen]: moving between
   // screens replaces the current entry, so 10 checks never leave 10 entries for the phone's back button to walk through.
   // Phone/browser back from a deep screen is caught in onPop and shown as the parent. Why: Travis 12/18, "hit Back over and over".
   var HOME = '#/';
-  var KNOWN = { b: 1, u: 1, add: 1, place: 1, move: 1, settings: 1, done: 1, find: 1 };
+  var KNOWN = { b: 1, u: 1, add: 1, place: 1, move: 1, settings: 1, done: 1, find: 1, notes: 1 };
   var curHash = null; // the screen on show
   var goingHome = false; // set while our own Home/Back button steps back to the Home entry
   var scrollMem = {}; // list screens remember where you were
@@ -315,6 +329,7 @@
       case 'move': return '#/u/' + enc(p.arg);
       case 'add': return p.arg ? '#/b/' + enc(p.arg) : HOME;
       case 'done': return '#/b/' + enc(p.arg);
+      case 'notes': return '#/b/' + enc(p.arg);
       default: return null;
     }
   }
@@ -339,11 +354,12 @@
     var hash = location.hash || HOME;
     if (!force && hash === curHash) return;
     rememberScroll();
-    curHash = hash; searchQ = ''; detailsOpen = false;
+    curHash = hash; searchQ = ''; detailsOpen = false; noteUndo = {}; noteListFill = null;
     closeSheet();
     render();
     main.focus({ preventScroll: true });
     if (hashParts(hash).name === 'find') document.getElementById('search').focus();
+    if (hashParts(hash).name === 'notes') { var nt = document.getElementById('nt-new'); nt.focus(); nt.setSelectionRange(nt.value.length, nt.value.length); }
     window.scrollTo(0, isList(hash) ? (scrollMem[hash] || 0) : 0);
   }
   // Re-draw the list on screen without losing the scroll spot (filter taps, background sync).
@@ -586,8 +602,10 @@
     }
     root.appendChild(list);
     fill();
+    var tools = h('div', { class: 'tools' }), saved = liveNotes(b).length;
+    tools.appendChild(h('button', { class: 'btn nt-open', type: 'button', onclick: function () { navTo('#/notes/' + enc(b)); } },
+      S.drafts[b] ? 'Add note (one not saved yet)' : saved ? 'Add note (' + saved + ' saved)' : 'Add note'));
     if (its.length) {
-      var tools = h('div', { class: 'tools' });
       function toggle(f) { viewFilter[b] = filter === f ? 'notdone' : f; searchQ = ''; rerender(); }
       if (!stor && done && left) tools.appendChild(toolBtn('Done (' + done + ')', 'aria-pressed', filter === 'done', function () { toggle('done'); }));
       if (!stor && fails) tools.appendChild(toolBtn('Fails (' + fails + ')', 'aria-pressed', filter === 'fails', function () { toggle('fails'); }));
@@ -596,8 +614,8 @@
         if (!findOpen[b]) { searchQ = ''; viewFilter[b] = 'notdone'; }
         rerender();
       }));
-      root.appendChild(tools);
     }
+    root.appendChild(tools);
     main.replaceChildren(root);
   }
 
@@ -653,6 +671,105 @@
     root.appendChild(h('button', { class: 'btn primary', type: 'button', onclick: function () { if (!tooSoon()) navHome(); } }, groupOf(b) === 'Buildings' ? 'Buildings' : 'Home'));
     root.appendChild(h('button', { class: 'btn quiet', type: 'button', onclick: function () { if (!tooSoon()) navTo('#/b/' + enc(b)); } }, 'Stay here'));
     main.replaceChildren(root);
+  }
+
+  // ---------- building notes ----------
+  // The phone keeps every note; the queue carries each one to the "Building notes" tab. A queue entry always holds the
+  // whole note, so the script writes one row per note id: sending twice, editing, deleting and undoing are all the same
+  // write. A delete only stamps the row, it never removes one.
+  var noteUndo = {}; // ids deleted while this notes screen is open: each keeps an "Undo delete" in its place
+  var noteListFill = null; // redraws the saved notes without touching the box he is talking into
+  var notesBlocked = false; // the Sheet refused a note; notes are left out of sends until the next syncAll
+  function stamp(d) { return todayStr(d) + ' ' + timeStr(d) + '.' + ('00' + d.getMilliseconds()).slice(-3); }
+  function liveNotes(b) { return S.notes.filter(function (n) { return n.building === b && !n.deleted; }); }
+  function noteWaiting(id) { return S.queue.some(function (q) { return q.kind === 'note' && q.row.noteid === id; }); }
+  function queueNote(n) {
+    n.updated = stamp(new Date());
+    S.queue = S.queue.filter(function (q) { return !(q.kind === 'note' && q.row.noteid === n.noteid); });
+    S.queue.push({ qid: uid(), kind: 'note', row: Object.assign({}, n) });
+    save(); renderBadge(); flush();
+  }
+  // Notes from the Sheet are added or updated, never removed: a row missing there must not wipe the phone's copy.
+  function mergeNotes(list) {
+    var mine = {};
+    S.notes.forEach(function (n) { mine[n.noteid] = n; });
+    list.forEach(function (n) {
+      var have = mine[n.noteid];
+      if (!have) S.notes.push(n);
+      else if (!noteWaiting(n.noteid) && !(have.updated > n.updated)) Object.assign(have, n);
+    });
+  }
+  function noteWhen(n) {
+    var d = new Date(n.date + 'T' + n.time);
+    if (isNaN(d.getTime())) return (n.date + ' ' + n.time).trim();
+    var o = { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' };
+    if (d.getFullYear() !== new Date().getFullYear()) o.year = 'numeric';
+    return d.toLocaleString('en-US', o);
+  }
+  function waitingText() {
+    if (!S.noteBlock) return 'Waiting to send';
+    if (S.noteBlock === 'old') return 'Waiting: the Sheet script needs the notes update. Kept on this phone.';
+    return 'Waiting, kept on this phone. The Sheet said: ' + S.noteBlock;
+  }
+
+  function noteCard(n, fill) {
+    var id = n.noteid;
+    function act(label, cls, onclick) { return h('button', { class: cls, type: 'button', onclick: onclick }, label); }
+    if (n.deleted) {
+      return h('div', { class: 'card nt-card', 'data-note': id }, h('div', { class: 'muted', role: 'status' }, 'Note deleted'),
+        act('Undo delete', 'btn nt-undo', function () { n.deleted = ''; delete noteUndo[id]; queueNote(n); fill(); }));
+    }
+    var card = h('div', { class: 'card nt-card', 'data-note': id }, h('div', { class: 'nt-when' }, noteWhen(n)));
+    if (Object.prototype.hasOwnProperty.call(S.edits, id)) {
+      var ed = h('textarea', { class: 'nt-box nt-edit', rows: '6', maxlength: '5000', 'aria-label': 'Change this note' });
+      ed.value = S.edits[id];
+      ed.addEventListener('input', function () { S.edits[id] = ed.value; save(); });
+      card.appendChild(ed);
+      card.appendChild(act('Save changes', 'btn primary', function () {
+        var text = ed.value.trim();
+        if (!text) { toast('Empty. Use Delete to remove it.'); return; }
+        delete S.edits[id];
+        if (text !== n.note) { n.note = text; queueNote(n); } else save();
+        fill();
+      }));
+      card.appendChild(act('Discard changes', 'btn quiet', function () { delete S.edits[id]; save(); fill(); }));
+      return card;
+    }
+    card.appendChild(h('div', { class: 'nt-text' }, n.note));
+    if (noteWaiting(id)) card.appendChild(h('div', { class: 'nt-wait' }, waitingText()));
+    card.appendChild(h('div', { class: 'nt-acts' },
+      act('Edit', 'tool', function () { S.edits[id] = n.note; save(); fill(); }),
+      act('Delete', 'tool', function () { n.deleted = stamp(new Date()); noteUndo[id] = true; queueNote(n); fill(); })));
+    return card;
+  }
+
+  function viewNotes(b) {
+    setHead(b, '#/b/' + enc(b));
+    var box = h('textarea', { id: 'nt-new', class: 'nt-box', rows: '6', maxlength: '5000', placeholder: 'Tap here, then the mic on your keyboard' });
+    box.value = S.drafts[b] || '';
+    // Saved on every keystroke, so a call, a dead battery or Back never costs him a half-said note.
+    box.addEventListener('input', function () { if (box.value) S.drafts[b] = box.value; else delete S.drafts[b]; save(); });
+    var list = h('div', { 'aria-live': 'polite' });
+    function fill() {
+      list.replaceChildren();
+      S.notes.filter(function (n) { return n.building === b && (!n.deleted || noteUndo[n.noteid]); })
+        .sort(function (a, c) { return (c.date + c.time).localeCompare(a.date + a.time); })
+        .forEach(function (n) { list.appendChild(noteCard(n, fill)); });
+    }
+    noteListFill = fill;
+    var saveBtn = h('button', { class: 'btn primary', type: 'button', onclick: function () {
+      var text = box.value.trim();
+      if (!text) { toast('Nothing to save yet'); return; }
+      var now = new Date();
+      var n = { noteid: uid(), date: todayStr(now), time: timeStr(now), building: b, note: text, addedby: S.settings.name || '', updated: '', deleted: '' };
+      S.notes.push(n); delete S.drafts[b]; box.value = ''; box.blur();
+      queueNote(n); fill(); toast('Note saved');
+    } }, 'Save note');
+    main.replaceChildren(h('div', null,
+      h('label', { for: 'nt-new' }, 'New note'),
+      h('div', { class: 'nt-warn' }, '\u26A0\uFE0E No names or health info.'),
+      box, saveBtn, list));
+    fill();
   }
 
   function enqueue(kind, row) {
@@ -1015,6 +1132,7 @@
       case 'find': viewFind(); break;
       case 'place': viewAddPlace(); break;
       case 'move': viewMove(arg); break;
+      case 'notes': viewNotes(arg); break;
       case 'settings': viewSettings(); break;
       default: viewHome();
     }
@@ -1022,7 +1140,13 @@
 
   // After a background sync, redraw only list screens (same scroll spot) so a half-typed note or form is never wiped.
   function softRender() {
-    var typing = document.activeElement && document.activeElement.id === 'search';
+    var at = document.activeElement;
+    if (curHash && hashParts(curHash).name === 'notes') {
+      renderBadge();
+      if (noteListFill && !(at && at.classList.contains('nt-edit'))) noteListFill();
+      return;
+    }
+    var typing = at && at.id === 'search';
     if (!typing && curHash && isList(curHash)) rerender(); else renderBadge();
   }
 

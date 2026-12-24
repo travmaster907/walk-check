@@ -1,5 +1,5 @@
 // Caches the app files so the app opens with no signal. Bump CACHE when any app file changes.
-var CACHE = 'smc-shell-1.6.0';
+var CACHE = 'smc-shell-1.7.0';
 var FILES = ['./', 'index.html', 'styles.css', 'app.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];
 
 self.addEventListener('install', function (e) {
