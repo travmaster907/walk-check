@@ -110,6 +110,8 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 
 /* building notes (nt-) */
 .btn.nt-open { justify-content: center; min-height: 56px; margin: 0; }
+.btn.nt-draft { justify-content: center; min-height: 52px; margin: 0; border: 2px solid var(--warnline); }
+#nt-place + .btn { margin: 14px 0 18px; }
 .nt-warn { margin-bottom: 6px; font-size: .9rem; font-weight: 700; color: var(--muted); }
 .nt-box { display: block; min-height: 180px; line-height: 1.35; resize: vertical; }
 #nt-new { margin-bottom: 2px; }

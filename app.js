@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '1.7.0';
+  var VERSION = '1.8.0';
   var KEY = 'smc.v1';
   var EXT = 'Extinguisher', AED = 'AED';
   var WARN_DAYS = 60;
@@ -12,6 +12,8 @@
   // After a save, ignore PASS / FAIL this long so a double tap cannot record the next unit.
   var GUARD_MS = 700;
   var GROUPS = ['Buildings', 'Fleet', 'Storage'];
+  // Building column for a note made from Home with no place picked. It is not a place: nothing adds it to the list.
+  var GENERAL = 'General';
 
   var CHIPS = {};
   CHIPS[EXT] = ['low pressure', 'pin/seal missing', 'damaged', 'blocked', 'missing', 'wrong spot', 'other'];
@@ -25,7 +27,7 @@
 
   // ---------- state ----------
   function defaults() {
-    return { items: [], buildings: [], places: [], checks: [], queue: [], problems: [], settings: { url: '', token: '', name: '' }, lastSync: null, lastError: '', ui: { open: {}, last: '' }, walk: [], notes: [], drafts: {}, edits: {}, noteBlock: '' };
+    return { items: [], buildings: [], places: [], checks: [], queue: [], problems: [], settings: { url: '', token: '', name: '' }, lastSync: null, lastError: '', ui: { open: {}, last: '' }, walk: [], notes: [], drafts: {}, noteTag: '', edits: {}, noteBlock: '' };
   }
   function load() {
     try {
@@ -308,7 +310,7 @@
   var failDraft = null; // {id, chips:[], photoName, photoBlob, note}
 
   // ---------- navigation ----------
-  // Screens form a tree: Home > Place > Unit (> Move), Home > Place > Notes, Home > Find, Home > Add, Home > Settings. Back always goes to the
+  // Screens form a tree: Home > Place > Unit (> Move), Home > Place > Notes, Home > Notes, Home > Find, Home > Add, Home > Settings. Back always goes to the
   // logical parent. The browser history holds at most two of our entries, [Home, current screen]: moving between
   // screens replaces the current entry, so 10 checks never leave 10 entries for the phone's back button to walk through.
   // Phone/browser back from a deep screen is caught in onPop and shown as the parent. Why: Travis 12/18, "hit Back over and over".
@@ -329,7 +331,7 @@
       case 'move': return '#/u/' + enc(p.arg);
       case 'add': return p.arg ? '#/b/' + enc(p.arg) : HOME;
       case 'done': return '#/b/' + enc(p.arg);
-      case 'notes': return '#/b/' + enc(p.arg);
+      case 'notes': return p.arg ? '#/b/' + enc(p.arg) : HOME;
       default: return null;
     }
   }
@@ -498,7 +500,7 @@
   }
   function viewHome() {
     setHead(monthName(), null, homeMenu);
-    var dm = doneMap(), root = h('div');
+    var dm = doneMap(), root = h('div', { class: 'screen' });
     if (!connected()) root.appendChild(h('div', { class: 'note' }, 'Sync is not set up yet. You can still check and add units; they wait on this phone. Set it up in Settings.'));
     var list = walkPlaces().filter(function (p) { return p.group !== 'Storage'; });
     var walked = S.items.filter(function (i) { return !isStorage(i.building); });
@@ -515,6 +517,13 @@
       list.filter(function (p) { return p.group === g; }).forEach(function (p) { grid.appendChild(placeTile(p, dm)); });
       root.appendChild(grid);
     });
+    var tools = h('div', { class: 'tools' });
+    // A half-said note in a place would otherwise only show once he opens that place.
+    Object.keys(S.drafts).filter(function (k) { return k !== GENERAL; }).sort(byLabel).forEach(function (k) {
+      tools.appendChild(h('button', { class: 'btn nt-draft', type: 'button', onclick: function () { navTo('#/notes/' + enc(k)); } }, '\u26A0\uFE0E Note not saved yet: ' + k));
+    });
+    tools.appendChild(noteButton(GENERAL, '#/notes'));
+    root.appendChild(tools);
     main.replaceChildren(root);
   }
 
@@ -602,9 +611,8 @@
     }
     root.appendChild(list);
     fill();
-    var tools = h('div', { class: 'tools' }), saved = liveNotes(b).length;
-    tools.appendChild(h('button', { class: 'btn nt-open', type: 'button', onclick: function () { navTo('#/notes/' + enc(b)); } },
-      S.drafts[b] ? 'Add note (one not saved yet)' : saved ? 'Add note (' + saved + ' saved)' : 'Add note'));
+    var tools = h('div', { class: 'tools' });
+    tools.appendChild(noteButton(b, '#/notes/' + enc(b)));
     if (its.length) {
       function toggle(f) { viewFilter[b] = filter === f ? 'notdone' : f; searchQ = ''; rerender(); }
       if (!stor && done && left) tools.appendChild(toolBtn('Done (' + done + ')', 'aria-pressed', filter === 'done', function () { toggle('done'); }));
@@ -682,6 +690,11 @@
   var notesBlocked = false; // the Sheet refused a note; notes are left out of sends until the next syncAll
   function stamp(d) { return todayStr(d) + ' ' + timeStr(d) + '.' + ('00' + d.getMilliseconds()).slice(-3); }
   function liveNotes(b) { return S.notes.filter(function (n) { return n.building === b && !n.deleted; }); }
+  function noteButton(b, hash) {
+    var saved = liveNotes(b).length;
+    return h('button', { class: 'btn nt-open', type: 'button', onclick: function () { navTo(hash); } },
+      S.drafts[b] ? 'Add note (one not saved yet)' : saved ? 'Add note (' + saved + ' saved)' : 'Add note');
+  }
   function noteWaiting(id) { return S.queue.some(function (q) { return q.kind === 'note' && q.row.noteid === id; }); }
   function queueNote(n) {
     n.updated = stamp(new Date());
@@ -743,12 +756,22 @@
     return card;
   }
 
-  function viewNotes(b) {
-    setHead(b, '#/b/' + enc(b));
+  // With no place (the Home button) it is the General notes screen, with an optional place to file the note under.
+  function viewNotes(place) {
+    var b = place || GENERAL, tag = null;
+    setHead(place || 'Notes', parentOf(curHash));
+    if (!place) {
+      // A place picked earlier only sticks while that note is still half said, so a new one never lands there by surprise.
+      if (!S.drafts[GENERAL]) S.noteTag = '';
+      tag = placePicker('nt-place', '');
+      tag.insertBefore(h('option', { value: '' }, 'No building (general)'), tag.firstChild);
+      tag.value = buildingNames().indexOf(S.noteTag) >= 0 ? S.noteTag : '';
+      tag.addEventListener('change', function () { S.noteTag = tag.value; save(); });
+    }
     var box = h('textarea', { id: 'nt-new', class: 'nt-box', rows: '6', maxlength: '5000', placeholder: 'Tap here, then the mic on your keyboard' });
     box.value = S.drafts[b] || '';
     // Saved on every keystroke, so a call, a dead battery or Back never costs him a half-said note.
-    box.addEventListener('input', function () { if (box.value) S.drafts[b] = box.value; else delete S.drafts[b]; save(); });
+    box.addEventListener('input', function () { if (box.value.trim()) S.drafts[b] = box.value; else delete S.drafts[b]; save(); });
     var list = h('div', { 'aria-live': 'polite' });
     function fill() {
       list.replaceChildren();
@@ -760,15 +783,16 @@
     var saveBtn = h('button', { class: 'btn primary', type: 'button', onclick: function () {
       var text = box.value.trim();
       if (!text) { toast('Nothing to save yet'); return; }
-      var now = new Date();
-      var n = { noteid: uid(), date: todayStr(now), time: timeStr(now), building: b, note: text, addedby: S.settings.name || '', updated: '', deleted: '' };
+      var now = new Date(), to = tag && tag.value || b;
+      var n = { noteid: uid(), date: todayStr(now), time: timeStr(now), building: to, note: text, addedby: S.settings.name || '', updated: '', deleted: '' };
       S.notes.push(n); delete S.drafts[b]; box.value = ''; box.blur();
-      queueNote(n); fill(); toast('Note saved');
+      if (tag) { tag.value = ''; S.noteTag = ''; }
+      queueNote(n); fill(); toast(to === b ? 'Note saved' : 'Saved under ' + to);
     } }, 'Save note');
     main.replaceChildren(h('div', null,
       h('label', { for: 'nt-new' }, 'New note'),
       h('div', { class: 'nt-warn' }, '\u26A0\uFE0E No names or health info.'),
-      box, saveBtn, list));
+      box, tag ? h('label', { for: 'nt-place' }, 'Building (optional)') : null, tag, saveBtn, list));
     fill();
   }
 
@@ -986,6 +1010,7 @@
     root.appendChild(h('button', { class: 'btn primary', type: 'button', style: 'margin-top:14px', onclick: function () {
       var name = nameIn.value.trim().replace(/\s+/g, ' ');
       if (!name) { msg.textContent = 'Type the name of the place.'; nameIn.focus(); return; }
+      if (name.toLowerCase() === GENERAL.toLowerCase()) { msg.textContent = GENERAL + ' is used for notes with no building. Pick another name.'; nameIn.focus(); return; }
       var clash = placeList().filter(function (p) { return p.name.toLowerCase() === name.toLowerCase(); })[0];
       if (clash) { msg.textContent = clash.name + ' is already on the list (' + clash.group + ').'; nameIn.focus(); return; }
       var row = { name: name, group: gSel.value };
